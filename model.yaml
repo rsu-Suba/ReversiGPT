@@ -1,6 +1,6 @@
-default_model: moe-2
+default_model: m1_2
 
-moe-1:
+m1:
   arch: moe_1
   embed_dim: 128
   block: 4
@@ -8,33 +8,61 @@ moe-1:
   num_mha: 2
   num_ffn: 2
   steps: 2
-  model_save_path: "models/TF/MoE-1.h5"
+  model_save_path: "models/TF/M1.h5"
 
-moe-2:
+m1_2:
+  arch: moe_1
+  embed_dim: 128
+  block: 4
+  head: 4
+  num_mha: 2
+  num_ffn: 2
+  steps: 2
+  dropout: 0.005
+  model_save_path: "models/TF/M1_2.keras"
+  batch_size: 384
+  learning_rate: 1.0e-4
+  label_smoothing: 0.0001
+
+m2:
   arch: moe_2
   embed_dim: 128
   block: 4
-  head: 8
+  head: 4
+  num_mha: 3
+  num_ffn: 2
+  steps: 2
+  dropout: 0.001
+  enable_mask: true
+  model_save_path: "models/TF/M2_1.keras"
+  batch_size: 512
+  learning_rate: 2.0e-4
+  label_smoothing: 0.00001
+
+m2s:
+  arch: moe_2
+  embed_dim: 96
+  block: 3
+  head: 3
   num_mha: 2
   num_ffn: 2
-  steps: 4
-  router_dim: 64
-  dropout: 0.1
-  model_save_path: "models/TF/MoE-2.keras"
-  batch_size: 350
-  learning_rate: 3.0e-6
-  label_smoothing: 0.001
-  weight_decay: 0.01
+  steps: 1
+  dropout: 0.0001
+  enable_mask: true
+  model_save_path: "models/TF/M2s.keras"
+  batch_size: 512
+  learning_rate: 1.0e-4
+  label_smoothing: 0.0001
 
 heavy:
   arch: transformer
   embed_dim: 256
   block: 8
   head: 8
-  model_save_path: "models/TF/4G.h5"
-  batch_size: 256
-  learning_rate: 6.018790701331087e-05
-  label_smoothing: 0.04165291567423903
+  model_save_path: "models/TF/3G.h5"
+  batch_size: 512
+  learning_rate: 3.0e-4
+  label_smoothing: 0.01
 
 nano:
   arch: transformer

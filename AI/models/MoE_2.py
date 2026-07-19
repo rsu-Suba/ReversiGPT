@@ -1,175 +1,259 @@
-import os
-import sys
 import tensorflow as tf
-from keras import layers, models
-sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..')))
-from AI.config_loader import load_config
+import keras
+from keras import layers, models, ops
 
-# Functions
-@tf.keras.utils.register_keras_serializable(package="MoE_2")
-def fast_gelu(x):
-    return tf.nn.gelu(x, approximate=True)
+class RMSNorm(layers.Layer):
+    def __init__(self, epsilon=1e-6, **kwargs):
+        super().__init__(**kwargs)
+        self.epsilon = epsilon
 
-@tf.keras.utils.register_keras_serializable(package="MoE_2")
-def pos_embedding_logic(args):
-    target, r, c = args
-    return target + tf.cast(r, target.dtype) + tf.cast(c, target.dtype)
-
-@tf.keras.utils.register_keras_serializable(package="MoE_2")
-def stone_count_logic(b):
-    return tf.reduce_sum(b, axis=[1, 2, 3])
-
-@tf.keras.utils.register_keras_serializable(package="MoE_2")
-def move_calc_logic(c):
-    return tf.maximum(tf.cast(c, tf.int32) - 4, 0)
-
-@tf.keras.utils.register_keras_serializable(package="MoE_2")
-def slice_prob_logic(p, i):
-    return p[:, i:i+1]
-
-# Token Embedding
-def TokenAndPositionEmbedding(d_model):
-    board_input = layers.Input(shape=(8, 8, 2), name="emb_board_in")
-    x_reshaped = layers.Reshape((64, 2))(board_input)
-    x_proj = layers.Dense(d_model, name="input_proj")(x_reshaped)
-
-    # Position
-    positions = tf.range(64)
-    row_emb = layers.Embedding(8, d_model, name="row_emb")(positions // 8)
-    col_emb = layers.Embedding(8, d_model, name="col_emb")(positions % 8)
-    x_with_pos = layers.Lambda(pos_embedding_logic, name='add_pos')([x_proj, row_emb, col_emb])
-
-    # Time step
-    stone_count = layers.Lambda(stone_count_logic, name="stone_count")(board_input)
-    current_moves = layers.Lambda(move_calc_logic, name="move_calc")(stone_count)
-    time_emb = layers.Embedding(65, d_model, name="time_emb")(current_moves)
-    time_emb_bc = layers.Reshape((1, d_model))(time_emb)
-
-    x = layers.Add(name="embedding_sum")([x_with_pos, time_emb_bc])
-
-    return models.Model(inputs=board_input, outputs=x, name="embedding")
-
-# Experts weights (MHA / FFN)
-def create_experts(d_model, num_heads, num_mha, num_ffn, block_idx, dropout_rate):
-    mha_experts = []
-    for i in range(num_mha):
-        mha_experts.append(
-            models.Sequential([
-                layers.LayerNormalization(epsilon=1e-6, name=f"b{block_idx}_mha{i}_ln"),
-                layers.MultiHeadAttention(num_heads=num_heads, key_dim=d_model//num_heads, name=f"b{block_idx}_mha{i}_att"),
-                layers.Dropout(dropout_rate, name=f"b{block_idx}_mha{i}_do")
-            ], name=f"b{block_idx}_mha_exp_{i}")
+    def build(self, input_shape):
+        self.scale = self.add_weight(
+            name='scale',
+            shape=(input_shape[-1],),
+            initializer='ones',
+            trainable=True
         )
 
-    ffn_experts = []
-    for i in range(num_ffn):
-        ffn_experts.append(
-            models.Sequential([
-                layers.LayerNormalization(epsilon=1e-6, name=f"b{block_idx}_ffn{i}_ln"),
-                layers.Dense(d_model * 4, activation=fast_gelu, name=f"b{block_idx}_ffn{i}_h"),
-                layers.Dense(d_model, name=f"b{block_idx}_ffn{i}_o"),
-                layers.Dropout(dropout_rate, name=f"b{block_idx}_ffn{i}_do")
-            ], name=f"b{block_idx}_ffn_exp_{i}")
+    def call(self, x):
+        x_f32 = tf.cast(x, tf.float32)
+        variance = tf.reduce_mean(tf.square(x_f32), axis=-1, keepdims=True)
+        x_normed = x_f32 * tf.math.rsqrt(variance + self.epsilon)
+        return x_normed * self.scale
+
+class TokenAndPositionEmbedding(layers.Layer):
+    def __init__(self, d_model, moves=64, **kwargs):
+        if 'position' in kwargs:
+            kwargs.pop('position')
+        super(TokenAndPositionEmbedding, self).__init__(**kwargs)
+        self.d_model = d_model
+        self.moves = moves
+        self.row_embedding = layers.Embedding(8, d_model, name="row_emb")
+        self.col_embedding = layers.Embedding(8, d_model, name="col_emb")
+        self.time_embedding = layers.Embedding(moves + 1, d_model, name="time_emb")
+
+    def call(self, inputs):
+        x, board = inputs
+
+        positions = tf.range(start=0, limit=64, delta=1, dtype=tf.int32)
+        r_emb = self.row_embedding(positions // 8)
+        c_emb = self.col_embedding(positions % 8)
+        
+        stone_count = tf.reduce_sum(board, axis=[1, 2, 3])
+        current_moves = tf.cast(stone_count, tf.int32) - 4
+        current_moves = tf.maximum(current_moves, 0)
+
+        t_emb = self.time_embedding(current_moves)
+        t_emb = tf.expand_dims(t_emb, axis=1)
+        
+        return x + tf.cast(r_emb, x.dtype) + tf.cast(c_emb, x.dtype) + tf.cast(t_emb, x.dtype)
+
+class MHA(layers.Layer):
+    def __init__(self, d_model, num_heads, rate=0.2, use_8dir_mask=False, **kwargs):
+        super().__init__(**kwargs)
+        self.use_8dir_mask = use_8dir_mask
+        self.att = layers.MultiHeadAttention(num_heads=num_heads, key_dim=d_model//num_heads)
+        self.rmsnorm = RMSNorm()
+        self.dropout = layers.Dropout(rate)
+        
+        if self.use_8dir_mask:
+            import numpy as np
+            mask = np.zeros((64, 64), dtype=bool)
+            for i in range(64):
+                r1, c1 = divmod(i, 8)
+                for j in range(64):
+                    r2, c2 = divmod(j, 8)
+                    if r1 == r2 or c1 == c2 or abs(r1 - r2) == abs(c1 - c2):
+                        mask[i, j] = True
+            self.attn_mask = tf.constant(mask, dtype=tf.bool)
+            self.attn_mask = tf.reshape(self.attn_mask, (1, 1, 64, 64))
+    
+    def call(self, x, training=False):
+        x_f32 = tf.cast(x, tf.float32)
+        normed_inputs = self.rmsnorm(x_f32)
+        
+        if self.use_8dir_mask:
+            attn_output = self.att(
+                query = normed_inputs,
+                value = normed_inputs,
+                key = normed_inputs,
+                attention_mask = self.attn_mask,
+                training = training
+            )
+        else:
+            attn_output = self.att(
+                query = normed_inputs,
+                value = normed_inputs,
+                key = normed_inputs,
+                training = training
+            )
+            
+        attn_output = self.dropout(attn_output, training=training)
+        return x_f32 + tf.cast(attn_output, tf.float32)
+
+class FFN(layers.Layer):
+    def __init__(self, d_model, rate=0.2, **kwargs):
+        super().__init__(**kwargs)
+        ff_dim = int(d_model * 8 / 3)
+        self.w1 = layers.Dense(ff_dim, name="w1")
+        self.w2 = layers.Dense(ff_dim, name="w2")
+        self.w3 = layers.Dense(d_model, name="w3")
+        self.rmsnorm = RMSNorm()
+        self.dropout = layers.Dropout(rate)
+    
+    def call(self, x, training=False):
+        x_f32 = tf.cast(x, tf.float32)
+        normed_inputs = self.rmsnorm(x_f32)
+        
+        gate = tf.nn.silu(self.w1(normed_inputs))
+        hidden = gate * self.w2(normed_inputs)
+        ffn_output = self.w3(hidden)
+        
+        ffn_output = self.dropout(ffn_output, training=training)
+        return x_f32 + tf.cast(ffn_output, tf.float32)
+
+class DynamicAssembly(layers.Layer):
+    def __init__(self, d_model, num_heads, num_mha=2, num_ffn=2, steps=2, rate=0.2, enable_mask=False, top_k=1, **kwargs):
+        super().__init__(**kwargs)
+        self.d_model = d_model
+        self.steps = steps
+        self.num_mha = num_mha
+        self.num_ffn = num_ffn
+        self.enable_mask = enable_mask
+        self.top_k = top_k
+        
+        self.mha_pool = []
+        for i in range(num_mha):
+            use_mask = self.enable_mask and (i % 2 == 1)
+            self.mha_pool.append(MHA(d_model, num_heads, rate, use_8dir_mask=use_mask, name=f"pool_mha_{i}"))
+            
+        self.ffn_pool = []
+        for i in range(num_ffn):
+            self.ffn_pool.append(FFN(d_model, rate, name=f"pool_ffn_{i}"))
+            
+        self.mha_router = layers.Dense(num_mha, name="mha_router")
+        self.ffn_router = layers.Dense(num_ffn, name="ffn_router")
+        
+        self.step_embedding = layers.Embedding(steps, d_model)
+        self.last_probs = []
+
+    def route_and_execute(self, x, pool, router, num_options, step_vec, training):
+        x_pooled = tf.reduce_mean(x, axis=1)
+        router_input = x_pooled + step_vec
+        logits = router(router_input)
+        probs = tf.nn.softmax(logits, axis=-1)
+        
+        k = min(self.top_k, num_options)
+        if k < num_options:
+            _, topk_indices = tf.math.top_k(probs, k=k)
+            mask = tf.reduce_sum(tf.one_hot(topk_indices, depth=num_options), axis=1)
+            mask = tf.cast(mask, probs.dtype)
+            
+            if training:
+                dispatch_frac = tf.reduce_mean(mask, axis=0)
+                prob_frac = tf.reduce_mean(probs, axis=0)
+                balancing_loss = num_options * tf.reduce_sum(dispatch_frac * prob_frac)
+                self.add_loss(tf.cast(0.01 * balancing_loss, tf.float32))
+
+            routed_probs = probs * mask
+            routed_probs = routed_probs / (tf.reduce_sum(routed_probs, axis=-1, keepdims=True) + 1e-9)
+        else:
+            routed_probs = probs
+            
+        outputs = [layer(x, training=training) for layer in pool]
+        stacked_outputs = tf.stack(outputs, axis=1)
+        
+        probs_bc = tf.expand_dims(routed_probs, axis=-1)
+        probs_bc = tf.expand_dims(probs_bc, axis=-1)
+        probs_bc = tf.cast(probs_bc, tf.float32)
+        
+        weighted_sum = tf.reduce_sum(stacked_outputs * probs_bc, axis=1)
+        return tf.cast(weighted_sum, x.dtype), probs
+
+    def call(self, x, training=False):
+        x = tf.cast(x, tf.float32)
+        if not training:
+            self.last_probs = []
+            
+        for i in range(self.steps):
+            step_vec = tf.cast(self.step_embedding(tf.convert_to_tensor([i])), tf.float32)
+            
+            x, mha_probs = self.route_and_execute(x, self.mha_pool, self.mha_router, self.num_mha, step_vec, training)
+            x, ffn_probs = self.route_and_execute(x, self.ffn_pool, self.ffn_router, self.num_ffn, step_vec, training)
+            
+            if not training:
+                self.last_probs.append(tf.concat([mha_probs, ffn_probs], axis=-1))
+                
+        return x
+
+class AttentionPooling(layers.Layer):
+    def __init__(self, d_model, num_heads=4, **kwargs):
+        super().__init__(**kwargs)
+        self.d_model = d_model
+        self.num_heads = num_heads
+
+    def build(self, input_shape):
+        self.query = self.add_weight(
+            name='query',
+            shape=(1, 1, self.d_model),
+            initializer='random_normal',
+            trainable=True
         )
-    return mha_experts, ffn_experts
+        self.mha = layers.MultiHeadAttention(num_heads=self.num_heads, key_dim=self.d_model // self.num_heads)
+        self.rmsnorm = RMSNorm()
 
-# Router for Experts
-def create_router(num_options, router_dim, block_idx):
-    return models.Sequential([
-        layers.Dense(router_dim, activation=fast_gelu, name=f"b{block_idx}_router_h"),
-        layers.Dense(num_options, name=f"b{block_idx}_router_l")
-    ], name=f"b{block_idx}_router")
+    def call(self, x, training=False):
+        batch_size = tf.shape(x)[0]
+        q = tf.tile(self.query, [batch_size, 1, 1])
+        pooled = self.mha(query=q, value=x, key=x, training=training)
+        pooled = self.rmsnorm(pooled)
+        return tf.squeeze(pooled, axis=1)
 
-# MoE
-def apply_moe_step(x, step_emb_layer, step_idx, router, mha_experts, ffn_experts):
-    step_vec = step_emb_layer(tf.constant([step_idx], dtype=tf.int32))
-    x_pooled = layers.GlobalAveragePooling1D(keepdims=False)(x)
-    router_input = layers.Add()([x_pooled, step_vec])
-    logits = router(router_input)
-    probs = layers.Activation('softmax', dtype='float32')(logits * 10.0)
-
-    mha_outs = []
-    for exp in mha_experts:
-        ln, att, do = exp.layers[0], exp.layers[1], exp.layers[2]
-        mha_outs.append(do(att(ln(x), ln(x))))
-
-    ffn_outs = []
-    for exp in ffn_experts:
-        ffn_outs.append(exp(x))
-
-    total_experts = mha_outs + ffn_outs
-    weighted_outs = []
-
-    for i, expert_out in enumerate(total_experts):
-        prob_slice = layers.Lambda(slice_prob_logic, arguments={'i': i}, name=f"slice_p_s{step_idx}_{i}")(probs)
-        prob_bc = layers.Reshape((1, 1))(prob_slice)
-        weighted_out = layers.Multiply()([expert_out, prob_bc])
-        weighted_outs.append(weighted_out)
-
-    summed_update = layers.Add()(weighted_outs) if len(weighted_outs) > 1 else weighted_outs[0]
-    return layers.Add()([x, summed_update])
-
-# MoE Transformer Block
-def build_block_model(block_idx, d_model, num_heads, num_mha, num_ffn, steps, router_dim, dropout_rate):
-    x_in = layers.Input(shape=(64, d_model), name=f"b{block_idx}_in")
-    mha_experts, ffn_experts = create_experts(d_model, num_heads, num_mha, num_ffn, block_idx, dropout_rate)
-    router = create_router(num_mha + num_ffn, router_dim, block_idx)
-    step_emb_layer = layers.Embedding(steps, d_model, name=f"b{block_idx}_step_emb")
-
-    curr_x = x_in
-    for s in range(steps):
-        curr_x = apply_moe_step(curr_x, step_emb_layer, s, router, mha_experts, ffn_experts)
-
-    return models.Model(inputs=x_in, outputs=curr_x, name=f"moe_block_{block_idx}")
-
-# Policy
-def build_policy_head(d_model):
-    x_in = layers.Input(shape=(64, d_model), name="p_in")
-    x = layers.Dense(d_model, activation=fast_gelu, name="p_h")(x_in)
-    x = layers.Dense(1, name="p_l")(x)
-    x = layers.Reshape((64,))(x)
-    out = layers.Activation('softmax', dtype='float32')(x)
-    return models.Model(inputs=x_in, outputs=out, name="p")
-
-# Value
-def build_value_head(d_model):
-    x_in = layers.Input(shape=(64, d_model), name="v_in")
-    x = layers.Conv1D(d_model // 4, 1, activation=fast_gelu, name="v_c")(x_in)
-    x = layers.Flatten(name="v_f")(x)
-    x = layers.Dense(d_model, activation=fast_gelu, name="v_h")(x)
-    out = layers.Dense(1, activation='tanh', dtype='float32')(x)
-    return models.Model(inputs=x_in, outputs=out, name="v")
-
-# Model
-def build_model(config=None):
-    if config is None: config = {}
+def build_model(config):
     d_model = config.get('embed_dim', 128)
     num_blocks = config.get('block', 4)
-    num_heads = config.get('head', 8)
+    num_heads = config.get('head', 4)
     num_mha = config.get('num_mha', 2)
     num_ffn = config.get('num_ffn', 2)
-    steps = config.get('steps', 4)
-    router_dim = config.get('router_dim', 64)
-    dropout_rate = config.get('dropout', 0.1)
+    steps = config.get('steps', 2)
+    dropout_rate = config.get('dropout', 0.2)
+    enable_mask = config.get('enable_mask', False)
+    input_shape = (8, 8, 3)
 
-    main_input = layers.Input(shape=(8, 8, 2), dtype=tf.float32, name="main_input")
-    x = TokenAndPositionEmbedding(d_model)(main_input)
+    inputs = layers.Input(shape=input_shape, dtype=tf.float32)
+    x = layers.Reshape((64, 3))(inputs)
+    x = layers.Dense(d_model)(x)
+    x = TokenAndPositionEmbedding(d_model, 64)([x, inputs])
 
-    for b in range(num_blocks):
-        x = build_block_model(b, d_model, num_heads, num_mha, num_ffn, steps, router_dim, dropout_rate)(x)
+    for _ in range(num_blocks):
+        x = DynamicAssembly(d_model, num_heads, num_mha=num_mha, num_ffn=num_ffn, steps=steps, rate=dropout_rate, enable_mask=enable_mask)(x)
+    
+    # Policy Head
+    policy_x = RMSNorm()(x)
+    policy_x = layers.Dense(d_model, activation='relu', name="policy_hidden")(policy_x)
+    policy_logits = layers.Dense(1, name="policy_logits")(policy_x)
+    policy_logits = layers.Reshape((64,))(policy_logits)
+    policy_head = layers.Activation('softmax', name='p', dtype='float32')(policy_logits)
 
-    policy = build_policy_head(d_model)(x)
-    value = build_value_head(d_model)(x)
-
-    return models.Model(inputs=main_input, outputs=[policy, value], name="MoE_2")
+    # Value Head
+    value_x = AttentionPooling(d_model, num_heads=num_heads)(x)
+    value_shared = layers.Dense(128, activation='relu', name="value_shared")(value_x)
+    
+    # V1: Win rate
+    win_hidden = layers.Dense(64, activation='relu', name="win_hidden")(value_shared)
+    win_out = layers.Dense(1, activation='tanh', name="win_out")(win_hidden)
+    
+    # V2: Score diff
+    score_hidden = layers.Dense(64, activation='relu', name="score_hidden")(value_shared)
+    score_out = layers.Dense(1, activation='tanh', name="score_out")(score_hidden)
+    
+    # V1 + V2
+    value_head = layers.Concatenate(name='v', axis=-1)([win_out, score_out])
+    
+    return keras.Model(inputs=inputs, outputs=[policy_head, value_head], name="moe_2")
 
 if __name__ == '__main__':
-    try:
-        conf = load_config(type('Args', (), {'model': 'moe-2'}))
-        model = build_model(conf)
-        model.summary()
-        print(f"\nTotal Parameters: {model.count_params():,}")
-    except Exception as e:
-        print(f"Build Error: {e}")
-        import traceback
-        traceback.print_exc()
+    conf = {'embed_dim': 128, 'block': 4, 'head': 4, 'num_mha': 3, 'num_ffn': 2, 'steps': 2}
+    model = build_model(conf)
+    model.summary()
+    print(f"Total Params: {model.count_params()}")

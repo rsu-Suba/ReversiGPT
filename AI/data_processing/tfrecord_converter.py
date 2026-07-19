@@ -8,6 +8,8 @@ import tensorflow as tf
 import multiprocessing
 from tqdm import tqdm
 import time
+sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '../..')))
+from AI.cpp.reversi_bitboard_cpp import ReversiBitboard
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 tf.config.set_visible_devices([], 'GPU')
 from config import TRAINING_DATA_DIR, CURRENT_GENERATION_DATA_SUBDIR, NUM_PARALLEL_GAMES
@@ -16,7 +18,7 @@ def serialize_sample(input_planes, policy, value):
     feature = {
         'input_planes': tf.train.Feature(bytes_list=tf.train.BytesList(value=[tf.io.serialize_tensor(input_planes).numpy()])),
         'policy': tf.train.Feature(bytes_list=tf.train.BytesList(value=[tf.io.serialize_tensor(policy).numpy()])),
-        'value': tf.train.Feature(float_list=tf.train.FloatList(value=[float(value)])),
+        'value': tf.train.Feature(float_list=tf.train.FloatList(value=[float(v) for v in value] if isinstance(value, list) else [float(value)]))
     }
     example_proto = tf.train.Example(features=tf.train.Features(feature=feature))
     return example_proto.SerializeToString()
@@ -28,11 +30,17 @@ def board_to_input_planes_tf(board_1d_tf, current_player_tf):
     return tf.stack([p_mask, o_mask], axis=-1)
 
 def process_and_write_file(args):
-    msgpack_path, output_path = args
+    msgpack_path, train_dir, val_dir = args
     sample_count = 0
+    
+    base_name = os.path.basename(msgpack_path).replace('.msgpack', '')
+    train_writer_path = os.path.join(train_dir, f"{base_name}.tfrecord")
+    val_writer_path = os.path.join(val_dir, f"{base_name}.tfrecord")
 
     try:
-        with tf.io.TFRecordWriter(output_path) as writer:
+        with tf.io.TFRecordWriter(train_writer_path) as train_writer, \
+             tf.io.TFRecordWriter(val_writer_path) as val_writer:
+            
             with open(msgpack_path, 'rb') as f:
                 unpacker = msgpack.Unpacker(f, raw=False, use_list=True)
                 for unpacked_item in unpacker:
@@ -41,27 +49,57 @@ def process_and_write_file(args):
                     for game_history in games:
                         if not game_history: continue
                         
+                        is_val = random.random() < 0.1
+                        writer = val_writer if is_val else train_writer
+                        
                         for record in game_history:
                             try:
                                 board_np = np.array(record['board'], dtype=np.int8)
                                 player = record['player']
                                 policy_np = np.array(record['policy'], dtype=np.float32)
-                                self_stones = np.sum(board_np == player)
-                                opp_stones = np.sum(board_np == (3 - player))
-                                if self_stones > opp_stones:
-                                    value = 1.0
-                                elif self_stones < opp_stones:
-                                    value = -1.0
+                                
+                                legal_moves = record.get('legal_moves', [])
+                                if not legal_moves:
+                                    board_obj = ReversiBitboard()
+                                    bb, wb = 0, 0
+                                    for i in range(64):
+                                        if board_np[i] == 1: bb |= (1 << i)
+                                        elif board_np[i] == 2: wb |= (1 << i)
+                                    board_obj.black_board = bb
+                                    board_obj.white_board = wb
+                                    board_obj.current_player = player
+                                    legal_moves = board_obj.get_legal_moves()
+                                
+                                value_raw = record.get('value', 0.0)
+                                if isinstance(value_raw, list):
+                                    val_list = [float(v) for v in value_raw]
                                 else:
-                                    value = 0.0
+                                    val_list = [float(value_raw)]
                                 
-                                board_tf = tf.convert_to_tensor(board_np, dtype=tf.int8)
+                                input_planes = np.zeros((8, 8, 3), dtype=np.float32)
+                                for i in range(64):
+                                    r, c = divmod(i, 8)
+                                    val = board_np[i]
+                                    if val == player:
+                                        input_planes[r, c, 0] = 1.0
+                                    elif val == (3 - player):
+                                        input_planes[r, c, 1] = 1.0
+                                    if i in legal_moves:
+                                        input_planes[r, c, 2] = 1.0
+                                        
+                                input_planes_tf = tf.convert_to_tensor(input_planes, dtype=tf.float32)
                                 policy_tf = tf.convert_to_tensor(policy_np, dtype=tf.float32)
-                                input_planes = board_to_input_planes_tf(board_tf, player)
                                 
-                                writer.write(serialize_sample(input_planes, policy_tf, value))
+                                feature = {
+                                    'input_planes': tf.train.Feature(bytes_list=tf.train.BytesList(value=[tf.io.serialize_tensor(input_planes_tf).numpy()])),
+                                    'policy': tf.train.Feature(bytes_list=tf.train.BytesList(value=[tf.io.serialize_tensor(policy_tf).numpy()])),
+                                    'value': tf.train.Feature(float_list=tf.train.FloatList(value=val_list))
+                                }
+                                example_proto = tf.train.Example(features=tf.train.Features(feature=feature))
+                                writer.write(example_proto.SerializeToString())
                                 sample_count += 1
-                            except: continue
+                            except Exception as e: 
+                                continue
     except Exception as e:
         print(f"Error processing {msgpack_path}: {e}")
         return 0
@@ -69,36 +107,24 @@ def process_and_write_file(args):
 
 if __name__ == "__main__":
     multiprocessing.set_start_method('spawn', force=True)
-    print(f"--- Instant Value Override Sanitizer ---")
-    print(f"Target: {CURRENT_GENERATION_DATA_SUBDIR}")
-    print(f"Logic: Value = (Self > Opponent ? 1.0 : -1.0) | Stack order: [Self, Opponent]")
-
+    print(f"--- TFRecord Converter (Greedy Value Mode) ---")
+    
     source_dir = os.path.join(TRAINING_DATA_DIR, CURRENT_GENERATION_DATA_SUBDIR)
     output_dir = os.path.join(source_dir, 'tfrecords')
     train_dir = os.path.join(output_dir, 'train')
     val_dir = os.path.join(output_dir, 'val')
     os.makedirs(train_dir, exist_ok=True); os.makedirs(val_dir, exist_ok=True)
 
-    for d in [train_dir, val_dir]:
-        for f in glob.glob(os.path.join(d, "*.tfrecord")): os.remove(f)
-
     msgpack_files = glob.glob(os.path.join(source_dir, '*.msgpack'))
-    print(f"DEBUG: Searching in {source_dir}")
-    print(f"DEBUG: Found {len(msgpack_files)} msgpack files.")
-    if not msgpack_files: exit()
+    if not msgpack_files: 
+        print(f"No msgpack files found in {source_dir}")
+        exit()
     
-    random.shuffle(msgpack_files)
-    val_split = max(1, int(len(msgpack_files) * 0.1))
-    train_files = msgpack_files[val_split:]
-    val_files = msgpack_files[:val_split]
-
-    current_time = int(time.time())
-    num_workers = NUM_PARALLEL_GAMES
-
+    print(f"Converting {len(msgpack_files)} files...")
+    num_workers = min(NUM_PARALLEL_GAMES, len(msgpack_files)) if len(msgpack_files) > 0 else 1
+    
     with multiprocessing.Pool(num_workers) as pool:
-        t_tasks = [(fp, os.path.join(train_dir, f"{current_time + i}.tfrecord")) for i, fp in enumerate(train_files)]
-        for _ in tqdm(pool.imap_unordered(process_and_write_file, t_tasks), total=len(t_tasks), desc="Converting Train"): pass
-        v_tasks = [(fp, os.path.join(val_dir, f"{current_time + len(train_files) + i}.tfrecord")) for i, fp in enumerate(val_files)]
-        for _ in tqdm(pool.imap_unordered(process_and_write_file, v_tasks), total=len(v_tasks), desc="Converting Val"): pass
+        tasks = [(fp, train_dir, val_dir) for fp in msgpack_files]
+        for _ in tqdm(pool.imap_unordered(process_and_write_file, tasks), total=len(tasks), desc="Converting"): pass
 
-    print("\nSanitization and Conversion Complete. All samples are now strictly normalized by stone counts.")
+    print("\nConversion Complete (Greedy Value).")

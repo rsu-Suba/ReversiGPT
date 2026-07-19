@@ -6,9 +6,6 @@ __pycache__/
 *.so
 build/
 
-# Data & Models
-data/
-
 # Logs
 logs/
 *.prof

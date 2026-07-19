@@ -1,0 +1,10 @@
+python train.py --model m2s \
+&& python AI/data_processing/tfrecord_converter.py \
+&& python AI/training/train_loop.py m1_1,m2s m2 \
+&& python review_parallel.py --model m2 \
+&& python tools/compare_models.py \
+      --m1 ./models/TF/M1.h5 --m1_name M1 \
+      --m2 ./models/TF/M2_1.keras --m2_name M2.1 \
+      --sims1 512 --sims2 512 \
+      --games 20 \
+      --puct1 7.0 --puct2 7.0

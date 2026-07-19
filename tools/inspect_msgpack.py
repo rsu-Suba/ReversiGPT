@@ -10,7 +10,7 @@ sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
 TRAINING_DATA_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', 'data'))
 
 def inspect_msgpack():
-    subdirs = ['3G']
+    subdirs = ['m2']
     
     for subdir in subdirs:
         data_dir = os.path.join(TRAINING_DATA_DIR, subdir)
@@ -56,7 +56,8 @@ def inspect_msgpack():
                 for step in steps:
                     record = game[step]
                     player = record['player']
-                    val = record['value']
+                    val_raw = record['value']
+                    val = val_raw[0] if isinstance(val_raw, list) else val_raw
                     
                     consistent = False
                     if val > 0:

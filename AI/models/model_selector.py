@@ -5,77 +5,115 @@ import keras
 import AI.models.MoE_1 as moe_1
 import AI.models.MoE_2 as moe_2
 import AI.models.transformer as transformer_model
+import AI.models.resnet as resnet_model
+import AI.training.scheduler as scheduler
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__name__), '..')))
 
 custom_objects = {
+    'WarmupCosineDecay': scheduler.WarmupCosineDecay,
     'MHA': moe_1.MHA,
     'FFN': moe_1.FFN,
     'DynamicAssembly': moe_1.DynamicAssembly,
-    # 'TokenAndPositionEmbedding': moe_1.TokenAndPositionEmbedding, # Comented out to fix 3G.h5 loading
-    'TokenAndPositionEmbedding': transformer_model.TokenAndPositionEmbedding, # Use Transformer version
-    
-    # Register Transformer classes
+    'TokenAndPositionEmbedding': transformer_model.TokenAndPositionEmbedding,
     'TransformerBlock': transformer_model.TransformerBlock,
-    
-    'fast_gelu': moe_2.fast_gelu,
-    'pos_embedding_logic': moe_2.pos_embedding_logic,
-    'stone_count_logic': moe_2.stone_count_logic,
-    'move_calc_logic': moe_2.move_calc_logic,
-    'slice_prob_logic': moe_2.slice_prob_logic
 }
 
-# Fix: If the model uses the transformer's embedding, we might need a way to distinguish.
-# But for now, let's add TransformerBlock which is the main missing piece.
-# Actually, let's verify if TokenAndPositionEmbedding is needed.
-# The error message only complained about 'TransformerBlock'.
-
-
 def identify_architecture(model):
-    layer_names = [l.name for l in model.layers]
-    for name in layer_names:
-        if 'moe_block' in name:
-            return 'moe_2'
-        
-    all_layers = []
-    def _collect(m):
-        if hasattr(m, 'layers'):
-            for l in m.layers:
-                all_layers.append(l)
-                _collect(l)
-    _collect(model)
+    """
+    Identifies the model architecture based on its name or layers.
+    """
+    model_name = getattr(model, 'name', '').lower()
+    if 'moe_2' in model_name:
+        return 'm2'
+    if 'moe_1' in model_name:
+        return 'm1'
+
+    layer_names = [l.name.lower() for l in model.layers]
+    if any('win_out' in n for n in layer_names) or any('score_out' in n for n in layer_names):
+        return 'm2'
+    if any('dynamic_assembly' in n for n in layer_names):
+        return 'm1'
+    if any('conv2d' in n for n in layer_names):
+        return 'resnet'
     
-    for l in all_layers:
-        type_name = type(l).__name__
-        if 'DynamicAssembly' in type_name: return 'moe_1'
-        if 'TransformerBlock' in type_name: return 'transformer'
-        
-    return 'unknown'
+    return 'transformer'
 
 def try_load_model(model_path, config=None):
-    # Try loading with default custom objects (Transformer version favored currently)
+    if config is None: config = {}
+    
+    if "Hybrid" in model_path:
+        config['hybrid'] = True
+        print(f" [Auto-Config] Detected Hybrid model from path: {model_path}")
+    if "3G" in model_path or "TF3" in model_path or "4G" in model_path:
+        config['embed_dim'] = 192 if "4G" in model_path else 256
+        config['block'] = 6 if "4G" in model_path else 8
+        config['head'] = 6 if "4G" in model_path else 8
+        config['arch'] = 'transformer'
+        print(f" [Auto-Config] Detected Heavy model from path: {model_path}")
+    elif "MoE-1" in model_path or "M1" in model_path:
+        config['embed_dim'] = 128
+        config['block'] = 4
+        config['head'] = 4
+        config['arch'] = 'moe_1'
+        print(f" [Auto-Config] Detected MoE-1 model from path: {model_path}")
+    elif "MoE-2" in model_path or "M2" in model_path:
+        config['embed_dim'] = 128
+        config['block'] = 4
+        config['head'] = 8
+        config['arch'] = 'moe_2'
+        print(f" [Auto-Config] Detected MoE-2 model from path: {model_path}")
+
+    arch_hint = config.get('arch', 'transformer').lower()
+    load_custom_objects = custom_objects.copy()
+    
+    if arch_hint == 'moe_2':
+        load_custom_objects['MHA'] = moe_2.MHA
+        load_custom_objects['FFN'] = moe_2.FFN
+        load_custom_objects['DynamicAssembly'] = moe_2.DynamicAssembly
+        load_custom_objects['TokenAndPositionEmbedding'] = moe_2.TokenAndPositionEmbedding
+        load_custom_objects['RMSNorm'] = moe_2.RMSNorm
+        load_custom_objects['AttentionPooling'] = moe_2.AttentionPooling
+    elif arch_hint == 'moe_1':
+        load_custom_objects['MHA'] = moe_1.MHA
+        load_custom_objects['FFN'] = moe_1.FFN
+        load_custom_objects['DynamicAssembly'] = moe_1.DynamicAssembly
+        load_custom_objects['TokenAndPositionEmbedding'] = moe_1.TokenAndPositionEmbedding
+
     try:
-        with tf.keras.utils.custom_object_scope(custom_objects):
-            model = tf.keras.models.load_model(model_path, compile=False)
+        with keras.utils.custom_object_scope(load_custom_objects):
+            model = keras.models.load_model(model_path, compile=False)
             arch = identify_architecture(model)
             print(f"Successfully loaded model directly. Identified architecture: {arch.upper()} ({model_path})")
+
+            if config and 'steps' in config:
+                target_steps = config['steps']
+                current_steps = None
+                
+                for layer in model.layers:
+                    if hasattr(layer, 'steps'):
+                        current_steps = layer.steps
+                        break
+                    if hasattr(layer, 'layers'):
+                        for sub_layer in layer.layers:
+                            if hasattr(sub_layer, 'steps'):
+                                current_steps = sub_layer.steps
+                                break
+                
+                if current_steps is not None and current_steps != target_steps:
+                    print(f" [Auto-Config] Model has steps={current_steps}, but config requires steps={target_steps}. Rebuilding model for Zero-shot Depth Extrapolation...")
+                    new_model = create_model(config)
+                    input_shape = new_model.inputs[0].shape
+                    planes = input_shape[-1] if input_shape[-1] is not None else 3
+                    dummy_board = tf.zeros((1, 8, 8, planes))
+                    new_model(dummy_board, training=False)
+                    new_model.set_weights(model.get_weights())
+                    model = new_model
+                    print(f"Successfully rebuilt model with steps={target_steps}.")
+
             return model
     except Exception as e:
-        print(f"Direct load (Transformer preference) failed: {e}")
-        
-        # Retry with MoE-1 TokenAndPositionEmbedding
-        print("Retrying with MoE-1 TokenAndPositionEmbedding...")
-        modified_custom_objects = custom_objects.copy()
-        modified_custom_objects['TokenAndPositionEmbedding'] = moe_1.TokenAndPositionEmbedding
-        
-        try:
-            with tf.keras.utils.custom_object_scope(modified_custom_objects):
-                model = tf.keras.models.load_model(model_path, compile=False)
-                arch = identify_architecture(model)
-                print(f"Successfully loaded model directly (MoE fallback). Identified architecture: {arch.upper()} ({model_path})")
-                return model
-        except Exception as e2:
-            print(f"Direct load (MoE fallback) failed: {e2}")
-            pass
+        print(f"Direct load failed: {e}")
+        pass
 
     if config:
         try:
@@ -112,7 +150,11 @@ def create_model(config):
         return moe_2.build_model(config)
     elif arch == 'moe_1':
         return moe_1.build_model(config)
+    elif arch == 'resnet':
+        return resnet_model.build_model(config)
     else:
         return transformer_model.build_model(
-            d_model=config['embed_dim'], num_blocks=config['block'], num_heads=config['head']
+            d_model=config.get('embed_dim', 128), 
+            num_blocks=config.get('block', 4), 
+            num_heads=config.get('head', 4)
         )

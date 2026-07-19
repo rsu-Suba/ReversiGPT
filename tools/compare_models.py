@@ -1,325 +1,472 @@
-import numpy as np
-import tensorflow as tf
 import os
 import sys
-import math
+import shutil
+import numpy as np
+import random
 import time
+import multiprocessing
+from multiprocessing import shared_memory
+import traceback
+
 sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
-from keras import mixed_precision
 from AI.cpp.reversi_bitboard_cpp import ReversiBitboard
-from AI.cpp.reversi_mcts_cpp import MCTS  # Use C++ MCTS
-from AI.models.model_selector import try_load_model
+from AI.cpp.reversi_mcts_cpp import MCTS as MCTS_CPP
 from AI.config_loader import load_config
-from AI.config import (
-    NUM_GAMES_COMPARE,
-    COMPARE_SIMS_N,
-    Model1_Path,
-    Model2_Path,
-    Model1_Name,
-    Model2_Name,
-    MCTS_PREDICT_BATCH_SIZE
-)
 
-mixed_precision.set_global_policy('mixed_float16')
+STATUS_IDLE = 0
+STATUS_REQ_READY = 1
+STATUS_PROCESSING = 2
+STATUS_RES_READY = 3
+STATUS_ERROR = -1
 
-def _print_numpy_board(board_1d):
-    print("  0 1 2 3 4 5 6 7")
-    for r in range(8):
-        row_str = f"{r}"
-        for c in range(8):
-            piece = board_1d[r * 8 + c]
-            if piece == 1: row_str += "🔴"
-            elif piece == 2: row_str += "⚪️"
-            else: row_str += "🟩"
-        print(row_str)
+global_worker_id = None
+global_shm_input_board = None
+global_shm_input_player = None
+global_shm_output_policy = None
+global_shm_output_value = None
+global_shm_status = None
+global_shm_counts = None
+global_shm_input_model_idx = None
 
-# Wrapper to bridge C++ MCTS and Keras Model (Same as in reviewHuman.py)
-class ModelWrapper:
-    def __init__(self, model):
-        self.model = model
-        self.predict_func = tf.function(
-            self._predict_tf,
-            input_signature=[
-                tf.TensorSpec(shape=[None, 64], dtype=tf.int8),
-                tf.TensorSpec(shape=[None], dtype=tf.int32) 
-            ]
-        )
+def create_shm_array(shm, shape, dtype):
+    return np.ndarray(shape, dtype=dtype, buffer=shm.buf)
 
-    def board_to_input_planes_tf(self, board_1d_tf, current_player_tf):
-        batch_size = tf.shape(board_1d_tf)[0]
-        board_2d = tf.reshape(board_1d_tf, (batch_size, 8, 8))
-        
-        player_broadcast = tf.reshape(current_player_tf, (batch_size, 1, 1))
-        player_broadcast = tf.tile(player_broadcast, [1, 8, 8])
-        
-        player_mask = tf.cast(tf.equal(board_2d, tf.cast(player_broadcast, tf.int8)), tf.float32)
-        opponent_mask = tf.cast(tf.equal(board_2d, tf.cast(3 - player_broadcast, tf.int8)), tf.float32)
-        
-        return tf.stack([player_mask, opponent_mask], axis=-1)
-
-    def _predict_tf(self, board_batch, player_batch):
-        input_planes = self.board_to_input_planes_tf(board_batch, player_batch)
-        policy, value = self.model(input_planes, training=False)
-        return policy, value
-
-    def _predict_internal_cpp(self, board_batch_np, player_batch_np):
-        board_tensor = tf.convert_to_tensor(board_batch_np, dtype=tf.int8)
-        player_tensor = tf.convert_to_tensor(player_batch_np, dtype=tf.int32)
-        policy, value = self.predict_func(board_tensor, player_tensor)
-        return policy.numpy(), value.numpy()
-
-class MCTS_AIPlayer:
-    def __init__(self, model_path, name, sims_per_move, config=None):
-        self.name = name
-        self.model_path = model_path
-        if model_path == "Random":
-            self.keras_model = None
-            self.mcts = None
-            print(f"Initialized Random Player '{name}'.")
+class DummyArgs:
+    def __init__(self, p):
+        p_lower = p.lower()
+        if "m2" in p_lower or "moe-2" in p_lower:
+            self.model = "m2"
+        elif "m1-2" in p_lower or "moe-1-2" in p_lower:
+            self.model = "m1_2"
+        elif "m1" in p_lower or "moe-1" in p_lower:
+            self.model = "m1"
+        elif "heavy" in p_lower or "tf3" in p_lower or "3g" in p_lower or "4g" in p_lower:
+            self.model = "heavy"
         else:
-            self.keras_model = try_load_model(model_path, config=config)
-            if self.keras_model is None:
-                 raise ValueError(f"Failed to load model: {model_path}")
-            
-            self.wrapped_model = ModelWrapper(self.keras_model)
-            # For comparison (AI vs AI), we must use batch_size=1 because our C++ MCTS 
-            # does not implement Virtual Loss for tree parallelization.
-            # Using large batch_size within a single game results in redundant searches of the same path.
-            batch_size = 1
-            self.mcts = MCTS(self.wrapped_model, 2.3, batch_size) # c_puct=2.3 from config
-            print(f"Initialized AI '{name}'. Model: {model_path}, SimsN: {sims_per_move}")
-            
-        self.sims_per_move = sims_per_move
+            self.model = "m2"
 
-    def choose_move(self, game_board: ReversiBitboard, player, verbose=False, temperature=1.0):
-        if self.model_path == "Random":
-            legal_moves = game_board.get_legal_moves()
-            if not legal_moves:
-                return None, 0, 0.0
-            chosen_move = np.random.choice(legal_moves)
-            return chosen_move, 1, 0.0
+def prediction_worker(m1_path, m2_path, shm_names, shapes, stop_event, batch_size_limit):
+    os.environ['TF_CPP_MIN_LOG_LEVEL']='3'
+    import tensorflow as tf
+    from keras import mixed_precision
+    import sys
+    sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+    from AI.models.model_selector import try_load_model
 
-        # C++ search: (board, player, num_simulations, add_noise)
-        # Enable noise to prevent identical games during comparison
-        root_node = self.mcts.search(game_board, player, self.sims_per_move, True)
+    mixed_precision.set_global_policy('mixed_float16')
 
-        children = root_node.children
-        if not children:
-            return None, 0, 0.0
+    shm_input_board = shared_memory.SharedMemory(name=shm_names['input_board'])
+    shm_input_player = shared_memory.SharedMemory(name=shm_names['input_player'])
+    shm_output_policy = shared_memory.SharedMemory(name=shm_names['output_policy'])
+    shm_output_value = shared_memory.SharedMemory(name=shm_names['output_value'])
+    shm_status = shared_memory.SharedMemory(name=shm_names['status'])
+    shm_counts = shared_memory.SharedMemory(name=shm_names['counts'])
+    shm_input_model_idx = shared_memory.SharedMemory(name=shm_names['input_model_idx'])
 
-        moves = list(children.keys())
-        visit_counts = np.array([children[move].n_visits for move in moves])
+    np_input_board = create_shm_array(shm_input_board, shapes['input_board'], np.int8)
+    np_input_player = create_shm_array(shm_input_player, shapes['input_player'], np.int32)
+    np_output_policy = create_shm_array(shm_output_policy, shapes['output_policy'], np.float32)
+    np_output_value = create_shm_array(shm_output_value, shapes['output_value'], np.float32)
+    np_status = create_shm_array(shm_status, shapes['status'], np.int8)
+    np_counts = create_shm_array(shm_counts, shapes['counts'], np.int32)
+    np_input_model_idx = create_shm_array(shm_input_model_idx, shapes['input_model_idx'], np.int32)
 
-        if temperature == 0:
-            best_move_idx = np.argmax(visit_counts)
-            chosen_move = moves[best_move_idx]
-        else:
-            # Add small epsilon to avoid div by zero if temperature is very small but not 0
-            if temperature < 1e-3: temperature = 1e-3
-            scaled_visits = visit_counts**(1.0 / temperature)
-            if np.sum(scaled_visits) == 0:
-                 probabilities = np.ones_like(scaled_visits) / len(scaled_visits)
-            else:
-                 probabilities = scaled_visits / np.sum(scaled_visits)
-            chosen_move = np.random.choice(moves, p=probabilities)
-
-        chosen_node = children[chosen_move]
-        visits = chosen_node.n_visits
-        
-        q_value = -chosen_node.q_value
-
-        return chosen_move, visits, q_value
-
-def simulate_game(player1_ai, player2_ai, verbose=False, black_thinks_like_white=False):
-    game_board = ReversiBitboard()
-    current_player = 1
-
-    player1_q_values = []
-    player2_q_values = []
-
-    if verbose:
-        print("\n--- New game ---")
-    while not game_board.is_game_over():
-        current_ai = player1_ai if current_player == 1 else player2_ai
-
-        if not game_board.get_legal_moves():
-            if verbose: print(f"Player {current_player} ({current_ai.name}) has no legal move -> Passed")
-            game_board.apply_move(-1)
-            current_player = 3 - current_player
-            continue
-
-        temp_game_board = ReversiBitboard()
-        temp_game_board.black_board = game_board.black_board
-        temp_game_board.white_board = game_board.white_board
-        temp_game_board.current_player = game_board.current_player
-        temp_game_board.passed_last_turn = game_board.passed_last_turn
-
-        search_player = current_player
-
-        if black_thinks_like_white and current_player == 1:
-            # Swap board perspective for black
-            temp_black_board = temp_game_board.black_board
-            temp_white_board = temp_game_board.white_board
-            temp_game_board.black_board = temp_white_board
-            temp_game_board.white_board = temp_black_board
-            # current_player stays 1, but we treat it as white (2) logic? 
-            # Actually if we swap boards, player 1 sees board as if they are white (but mapped to black bits).
-            # This is complex logic, assuming standard play for now.
+    gpus = tf.config.experimental.list_physical_devices('GPU')
+    if gpus:
+        try:
+            for gpu in gpus:
+                tf.config.experimental.set_memory_growth(gpu, True)
+        except RuntimeError as e:
             pass
 
-        num_turns = len(game_board.history)
-        temperature = 1.0 if num_turns < 10 else 0.0 # Reduce temperature faster for evaluation
+    models_dict = {}
+    predict_funcs = {}
+
+    for i, p in enumerate([m1_path, m2_path]):
+        if p.lower() == "random":
+            continue
+        try:
+            args = DummyArgs(p)
+            config = load_config(args)
+            m_obj = try_load_model(p, config)
+            models_dict[i] = m_obj
+            num_inputs = len(m_obj.inputs) if hasattr(m_obj, 'inputs') else 1
+
+            def make_predict_step(model_obj, n_inp):
+                input_shape = model_obj.inputs[0].shape
+                is_3_plane = (input_shape[-1] == 3)
+                
+                @tf.function(
+                    input_signature=[
+                        tf.TensorSpec(shape=[256, 128], dtype=tf.int8),
+                        tf.TensorSpec(shape=[256], dtype=tf.int32)
+                    ],
+                    jit_compile=True
+                )
+                def step(b, p_batch):
+                    bs = tf.shape(b)[0]
+                    b2d = tf.reshape(b[:, :64], (bs, 8, 8))
+                    legal2d = tf.reshape(b[:, 64:], (bs, 8, 8))
+                    pval = tf.reshape(tf.cast(p_batch, tf.int8), (bs, 1, 1))
+                    me = tf.cast(tf.equal(b2d, pval), tf.float32)
+                    opp = tf.cast(tf.equal(b2d, 3 - pval), tf.float32)
+                    
+                    if is_3_plane:
+                        legal = tf.cast(legal2d, tf.float32)
+                        planes = tf.stack([me, opp, legal], axis=-1)
+                    else:
+                        planes = tf.stack([me, opp], axis=-1)
+                        
+                    if n_inp == 1: out = model_obj(planes, training=False)
+                    else:
+                        dummy = [planes] + [tf.zeros_like(planes) for _ in range(n_inp - 1)]
+                        out = model_obj(dummy, training=False)
+                    
+                    policy = out[0]
+                    value = out[1]
+                    if len(value.shape) == 1 or value.shape[-1] == 1:
+                        value = tf.reshape(value, [-1, 1])
+                        value = tf.concat([value, value], axis=-1)
+                    return policy, value
+                
+                # Warmup
+                dummy_b = tf.zeros((256, 128), dtype=tf.int8)
+                dummy_p = tf.ones((256,), dtype=tf.int32)
+                step(dummy_b, dummy_p)
+                return step
+
+            predict_funcs[i] = make_predict_step(m_obj, num_inputs)
+        except Exception as e:
+            print(f"FATAL: Model load error for {p}: {e}")
+            return
+
+    num_parallel = shapes['status'][0]
+
+    print("[PredictionWorker] All models loaded.", flush=True)
+
+    while not stop_event.is_set():
+        ready_indices = np.where(np_status == STATUS_REQ_READY)[0]
+        num_ready = len(ready_indices)
+
+        if num_ready > 0:
+            start_wait = time.time()
+            while num_ready < num_parallel and (time.time() - start_wait) < 0.002:
+                time.sleep(0.0005)
+                ready_indices = np.where(np_status == STATUS_REQ_READY)[0]
+                num_ready = len(ready_indices)
+
+            np_status[ready_indices] = STATUS_PROCESSING
+            
+            model_groups = {}
+            for worker_idx in ready_indices:
+                m_id = np_input_model_idx[worker_idx]
+                count = np_counts[worker_idx]
+                if count <= 0 or count > batch_size_limit:
+                    np_status[worker_idx] = STATUS_ERROR
+                    continue
+                if m_id not in model_groups: model_groups[m_id] = []
+                model_groups[m_id].append((worker_idx, count))
+                
+            for m_id, group in model_groups.items():
+                if m_id not in predict_funcs:
+                    for w_idx, _ in group: np_status[w_idx] = STATUS_ERROR
+                    continue
+                    
+                total_boards = []
+                total_players = []
+                worker_map = []
+                current_idx = 0
+                for w_idx, count in group:
+                    b = np_input_board[w_idx, :count, :]
+                    p = np_input_player[w_idx, :count]
+                    total_boards.append(b)
+                    total_players.append(p)
+                    worker_map.append((w_idx, current_idx, count))
+                    current_idx += count
+                    
+                combined_boards = np.concatenate(total_boards, axis=0)
+                combined_players = np.concatenate(total_players, axis=0)
+                
+                try:
+                    actual_size = combined_boards.shape[0]
+                    pad_size = 256 - actual_size
+                    if pad_size > 0:
+                        padded_b = np.pad(combined_boards, ((0, pad_size), (0, 0)), mode='constant')
+                        padded_p = np.pad(combined_players, ((0, pad_size),), mode='constant')
+                    else:
+                        padded_b = combined_boards
+                        padded_p = combined_players
+
+                    policy_batch, value_batch = predict_funcs[m_id](
+                        tf.convert_to_tensor(padded_b, dtype=tf.int8), 
+                        tf.convert_to_tensor(padded_p, dtype=tf.int32)
+                    )
+                    policy_np = policy_batch.numpy()[:actual_size]
+                    value_np = value_batch.numpy()[:actual_size]
+                    
+                    for w_idx, start_idx, count in worker_map:
+                        np_output_policy[w_idx, :count, :] = policy_np[start_idx:start_idx+count, :]
+                        np_output_value[w_idx, :count, :] = value_np[start_idx:start_idx+count, :]
+                        np_status[w_idx] = STATUS_RES_READY
+                except Exception as e:
+                    for w_idx, _, _ in worker_map: np_status[w_idx] = STATUS_ERROR
+
+global_shm_objects_list = []
+
+def worker_init(id_q, shm_names, shapes):
+    global global_worker_id
+    global global_shm_input_board
+    global global_shm_input_player
+    global global_shm_output_policy
+    global global_shm_output_value
+    global global_shm_status
+    global global_shm_counts
+    global global_shm_input_model_idx
+    global global_shm_objects_list
+
+    global_worker_id = id_q.get()
+
+    shm_input_board = shared_memory.SharedMemory(name=shm_names['input_board'])
+    shm_input_player = shared_memory.SharedMemory(name=shm_names['input_player'])
+    shm_output_policy = shared_memory.SharedMemory(name=shm_names['output_policy'])
+    shm_output_value = shared_memory.SharedMemory(name=shm_names['output_value'])
+    shm_status = shared_memory.SharedMemory(name=shm_names['status'])
+    shm_counts = shared_memory.SharedMemory(name=shm_names['counts'])
+    shm_input_model_idx = shared_memory.SharedMemory(name=shm_names['input_model_idx'])
+
+    global_shm_objects_list.extend([
+        shm_input_board, shm_input_player, shm_output_policy,
+        shm_output_value, shm_status, shm_counts, shm_input_model_idx
+    ])
+
+    global_shm_input_board = create_shm_array(shm_input_board, shapes['input_board'], np.int8)
+    global_shm_input_player = create_shm_array(shm_input_player, shapes['input_player'], np.int32)
+    global_shm_output_policy = create_shm_array(shm_output_policy, shapes['output_policy'], np.float32)
+    global_shm_output_value = create_shm_array(shm_output_value, shapes['output_value'], np.float32)
+    global_shm_status = create_shm_array(shm_status, shapes['status'], np.int8)
+    global_shm_counts = create_shm_array(shm_counts, shapes['counts'], np.int32)
+    global_shm_input_model_idx = create_shm_array(shm_input_model_idx, shapes['input_model_idx'], np.int32)
+
+def c_predict_callback(board_batch, player_batch):
+    try:
+        worker_id = global_worker_id
+        batch_size = len(board_batch)
         
-        # Note: choose_move expects integer player (1 or 2)
-        move, visits, q_value = current_ai.choose_move(temp_game_board, search_player, verbose=verbose, temperature=temperature)
+        board_batch_np = np.array(board_batch, dtype=np.int8)
+        player_batch_np = np.array(player_batch, dtype=np.int32)
+        
+        global_shm_input_board[worker_id, :batch_size, :] = board_batch_np
+        global_shm_input_player[worker_id, :batch_size] = player_batch_np
+        global_shm_counts[worker_id] = batch_size
+        global_shm_status[worker_id] = STATUS_REQ_READY
 
-        if current_ai == player1_ai:
-            player1_q_values.append(q_value)
-        else:
-            player2_q_values.append(q_value)
+        while global_shm_status[worker_id] == STATUS_REQ_READY or global_shm_status[worker_id] == STATUS_PROCESSING:
+            time.sleep(0.0001)
 
-        if move is None: # Should not happen if legal moves exist, handled above
-            if verbose: print(f"AI {current_ai.name} passed")
-            game_board.apply_move(-1)
-            current_player = 3 - current_player
+        if global_shm_status[worker_id] == STATUS_ERROR:
+            return np.zeros((batch_size, 64), dtype=np.float32), np.zeros((batch_size,), dtype=np.float32)
+
+        policy = global_shm_output_policy[worker_id, :batch_size, :].copy()
+        value = global_shm_output_value[worker_id, :batch_size, 0].copy() # Return 1D array
+        global_shm_status[worker_id] = STATUS_IDLE
+        
+        return policy, value
+    except Exception as e:
+        print(f"[c_predict_callback] FATAL ERROR: {e}", flush=True)
+        import traceback
+        traceback.print_exc()
+        raise e
+
+class CppProxy:
+    def _predict_internal_cpp(self, b, p):
+        return c_predict_callback(b, p)
+
+def game_worker(game_id, m1_is_random, m2_is_random, sims_n_1, sims_n_2, puct_1, puct_2):
+    seed = game_id * 1000 + os.getpid() % 1000
+    np.random.seed(seed)
+    random.seed(seed)
+
+    worker_id = global_worker_id
+    game = ReversiBitboard()
+    
+    mcts_1 = MCTS_CPP(CppProxy(), c_puct=puct_1, batch_size=8)
+    mcts_2 = MCTS_CPP(CppProxy(), c_puct=puct_2, batch_size=8)
+    
+    m1_is_black = (game_id % 2 == 1)
+    model_black_idx = 0 if m1_is_black else 1
+    model_white_idx = 1 if m1_is_black else 0
+    is_black_random = m1_is_random if m1_is_black else m2_is_random
+    is_white_random = m2_is_random if m1_is_black else m1_is_random
+    
+    q_vals_1, q_vals_2 = [], []
+
+    while not game.is_game_over():
+        valid = game.get_legal_moves()
+        if not valid:
+            game.apply_move(-1)
             continue
 
-        if verbose:
-            print(f"{current_player} ({current_ai.name}) chose: {move} (Visits: {visits}, Q num: {q_value:.4f})")
-        game_board.apply_move(move)
-        current_player = 3 - current_player
+        cp = game.current_player
+        current_m_idx = model_black_idx if cp == 1 else model_white_idx
+        is_random = is_black_random if cp == 1 else is_white_random
+        is_m1_turn = (cp == 1 and m1_is_black) or (cp == 2 and not m1_is_black)
 
-    winner = game_board.get_winner()
-    black_count = game_board.count_set_bits(game_board.black_board)
-    white_count = game_board.count_set_bits(game_board.white_board)
-    final_board_np = game_board.board_to_numpy()
+        if is_random:
+            action = random.choice(valid)
+        else:
+            global_shm_input_model_idx[worker_id] = current_m_idx
+            current_sims = sims_n_1 if is_m1_turn else sims_n_2
+            current_mcts = mcts_1 if is_m1_turn else mcts_2
+            
+            root = current_mcts.search(game, cp, current_sims, True)
+            if not root.children:
+                action = random.choice(valid)
+            else:
+                num_turns = len(game.history)
+                temp = 1.0 if num_turns < 8 else 0.0
+                moves = list(root.children.keys())
+                visits = np.array([root.children[m].n_visits for m in moves], dtype=np.float64)
 
-    if verbose:
-        print(f"\nGame finish. Scores: Black = {black_count}, White = {white_count}")
-        _print_numpy_board(final_board_np)
-        if winner == 1: print(f"Win: Black ({player1_ai.name})")
-        elif winner == 2: print(f"Win: White ({player2_ai.name})")
-        else: print("Draw")
+                if temp == 0:
+                    noise = np.random.dirichlet([0.03] * len(moves))
+                    visits_noisy = visits + noise * 0.05 * np.max(visits)
+                    action = moves[np.argmax(visits_noisy)]
+                else:
+                    noise = np.random.dirichlet([0.3] * len(moves))
+                    visits = 0.75 * visits + 0.25 * noise * np.sum(visits)
+                    scaled = visits ** (1.0 / max(temp, 1e-3))
+                    if np.sum(scaled) == 0:
+                        probs = np.ones_like(scaled) / len(scaled)
+                    else:
+                        probs = scaled / np.sum(scaled)
+                    action = np.random.choice(moves, p=probs)
+                    
+                q = -root.children[action].q_value
+                if is_m1_turn: q_vals_1.append(q)
+                else: q_vals_2.append(q)
 
-    return winner, black_count, white_count, player1_q_values, player2_q_values, final_board_np
+        game.apply_move(action)
 
-def run_comparison(model1_path, model1_name, model2_path, model2_name, num_games, SIMS_N, game_verbose=False, black_thinks_like_white=False):
-# ...
-    print(f"--- Model compare: {model1_name} vs {model2_name} ---")
+    black_stones = game.count_set_bits(game.black_board)
+    white_stones = game.count_set_bits(game.white_board)
+    winner = game.get_winner()
+    if winner == 1: black_stones += 64 - (black_stones + white_stones)
+    elif winner == 2: white_stones += 64 - (black_stones + white_stones)
     
-    # Avoid parsing command line args when loading config for files
-    class DummyArgs:
-        def __init__(self):
-            self.model = 'moe-2' # Default fallback
+    m1_stones = black_stones if m1_is_black else white_stones
+    m2_stones = white_stones if m1_is_black else black_stones
+    
+    res_winner = 0
+    if m1_stones > m2_stones: res_winner = 1
+    elif m2_stones > m1_stones: res_winner = 2
 
-    # Helper to safely load config or default
-    def get_config_for_path(path):
-        try:
-            # If path indicates a specific known config in yaml, try to map it?
-            # Or just rely on fallback.
-            # load_config(DummyArgs()) will load 'moe-2' config.
-            # But try_load_model handles most logic.
-            # If it is .h5, we might want None to let model_selector handle it.
-            if path.endswith('.h5'):
-                 return None
-            return load_config(DummyArgs())
-        except:
-            return None
+    return res_winner, m1_stones, m2_stones, np.mean(q_vals_1) if q_vals_1 else 0.0, np.mean(q_vals_2) if q_vals_2 else 0.0
 
-    ai1 = MCTS_AIPlayer(model1_path, model1_name, SIMS_N, config=get_config_for_path(model1_path))
-    ai2 = MCTS_AIPlayer(model2_path, model2_name, SIMS_N, config=get_config_for_path(model2_path))
+def _worker_wrapper(args):
+    try: return game_worker(*args)
+    except Exception as e:
+        print(f"Error in game {args[0]}: {e}")
+        return None
 
-    wins = {ai1.name: 0, ai2.name: 0, "Draw": 0}
-    total_stones = {ai1.name: 0, ai2.name: 0}
-    all_q_values_ai1 = []
-    all_q_values_ai2 = []
+def run_comparison_fast(m1_path, m1_name, m2_path, m2_name, num_games, sims_1, sims_2, workers=20, puct_1=0.75, puct_2=0.75):
     start_time = time.time()
-
-    print(f"\nStart simulation -> {num_games}")
-    for i in range(num_games):
-        if i % 2 == 0:
-            p1, p2 = ai1, ai2
-            p1_name, p2_name = ai1.name, ai2.name
-        else:
-            p1, p2 = ai2, ai1
-            p1_name, p2_name = ai2.name, ai1.name
-
-        winner, black_count, white_count, p1_q_values, p2_q_values, final_board_np = simulate_game(p1, p2, verbose=game_verbose)
-
-        # Print final board and score for each game
-        print(f"\nGame {i+1} Result: {p1_name} (Black) {black_count} - {white_count} {p2_name} (White)")
-        _print_numpy_board(final_board_np)
-
-        if p1 == ai1:
-            all_q_values_ai1.extend(p1_q_values)
-            all_q_values_ai2.extend(p2_q_values)
-        else:
-            all_q_values_ai1.extend(p2_q_values)
-            all_q_values_ai2.extend(p1_q_values)
-
-        # Winner 1 is always Black (p1), 2 is White (p2)
-        if winner == 1: # p1 won
-            wins[p1_name] += 1
-            total_stones[p1_name] += black_count
-            total_stones[p2_name] += white_count
-        elif winner == 2: # p2 won
-            wins[p2_name] += 1
-            total_stones[p1_name] += black_count
-            total_stones[p2_name] += white_count
-        else:
-            wins["Draw"] += 1
-            total_stones[p1_name] += black_count
-            total_stones[p2_name] += white_count
-
-        progress = (i + 1) / num_games
-        bar = '#' * int(progress * 20)
-        print(f"[{bar:<20}] {int(progress*100)}% | Wins: {ai1.name} {wins[ai1.name]} - {wins[ai2.name]} {ai2.name} (Draw: {wins['Draw']})", end='\r')
-
-    end_time = time.time()
-    print("\n\nSimulation finish")
-    print(f"Total: {end_time - start_time:.2f} sec")
-    print("\n--- Results ---")
-    print(f"SimsN : {SIMS_N}")
-    print(f"{ai1.name} wins: {wins[ai1.name]}")
-    print(f"{ai2.name} wins: {wins[ai2.name]}")
-    print(f"Draw: {wins['Draw']}")
-    print("-----------------")
-    avg_stones_1 = total_stones[ai1.name] / num_games
-    avg_stones_2 = total_stones[ai2.name] / num_games
-    print(f"{ai1.name} ave scores: {avg_stones_1:.1f}")
-    print(f"{ai2.name} ave scores: {avg_stones_2:.1f}")
-
-    if all_q_values_ai1:
-        print(f"{ai1.name} ave Q num: {np.mean(all_q_values_ai1):.4f}")
-    else:
-        print(f"No Q num data of {ai1.name}")
-    if all_q_values_ai2:
-        print(f"{ai2.name} ave Q num: {np.mean(all_q_values_ai2):.4f}")
-    else:
-        print(f"No Q num data of {ai2.name}")
-    print("-----------------")
-
-    avg_stones_1 = total_stones[ai1.name] / num_games
-    avg_stones_2 = total_stones[ai2.name] / num_games
-    avg_q1 = np.mean(all_q_values_ai1) if all_q_values_ai1 else 0.0
-    avg_q2 = np.mean(all_q_values_ai2) if all_q_values_ai2 else 0.0
-
-    stats = {
-        ai1.name: {"wins": wins[ai1.name], "stones": avg_stones_1, "q": avg_q1},
-        ai2.name: {"wins": wins[ai2.name], "stones": avg_stones_2, "q": avg_q2},
-        "draws": wins["Draw"]
+    shapes = {
+        'input_board': (workers, 8, 128),
+        'input_player': (workers, 8),
+        'output_policy': (workers, 8, 64),
+        'output_value': (workers, 8, 2),
+        'status': (workers,),
+        'counts': (workers,),
+        'input_model_idx': (workers,)
+    }
+    dtypes = {
+        'input_board': np.int8,
+        'input_player': np.int32,
+        'output_policy': np.float32,
+        'output_value': np.float32,
+        'status': np.int8,
+        'counts': np.int32,
+        'input_model_idx': np.int32
     }
     
-    return stats
+    shm_objects, shm_names = {}, {}
+    try:
+        for key, shape in shapes.items():
+            shm = shared_memory.SharedMemory(create=True, size=int(np.prod(shape)) * np.dtype(dtypes[key]).itemsize)
+            shm_objects[key] = shm; shm_names[key] = shm.name
+
+        ctx = multiprocessing.get_context("spawn")
+        id_queue = ctx.Queue()
+        for i in range(workers): id_queue.put(i)
+
+        stop_event = ctx.Event()
+        pred_process = ctx.Process(target=prediction_worker, args=(m1_path, m2_path, shm_names, shapes, stop_event, 8))
+        pred_process.start()
+        
+        print("Waiting for GPU prediction server to initialize (10s)...", flush=True)
+        time.sleep(10)
+
+        m1_is_random = (m1_path.lower() == 'random')
+        m2_is_random = (m2_path.lower() == 'random')
+
+        stats = {m1_name: {'wins': 0, 'stones': []}, m2_name: {'wins': 0, 'stones': []}, 'draws': 0}
+        q1_all, q2_all = [], []
+
+        print(f"--- Fast Match: {m1_name}(Sims:{sims_1}, PUCT:{puct_1}) vs {m2_name}(Sims:{sims_2}, PUCT:{puct_2}) ({num_games} games) ---")
+        with ctx.Pool(workers, initializer=worker_init, initargs=(id_queue, shm_names, shapes)) as pool:
+            args = [(i + 1, m1_is_random, m2_is_random, sims_1, sims_2, puct_1, puct_2) for i in range(num_games)]
+            for i, result in enumerate(pool.imap_unordered(_worker_wrapper, args)):
+                if not result: continue
+                res_winner, m1_stones, m2_stones, q1, q2 = result
+                stats[m1_name]['stones'].append(m1_stones)
+                stats[m2_name]['stones'].append(m2_stones)
+                q1_all.append(q1); q2_all.append(q2)
+                
+                if res_winner == 1: stats[m1_name]['wins'] += 1
+                elif res_winner == 2: stats[m2_name]['wins'] += 1
+                else: stats['draws'] += 1
+                
+                w_str = m1_name if res_winner == 1 else (m2_name if res_winner == 2 else "Draw")
+                print(f"[{i+1}/{num_games}] {m1_name}:{m1_stones} vs {m2_name}:{m2_stones} | Winner: {w_str}")
+                
+        stop_event.set()
+        pred_process.join()
+
+        m1_avg_stones = np.mean(stats[m1_name]['stones'])
+        m2_avg_stones = np.mean(stats[m2_name]['stones'])
+        stats[m1_name]['stones'] = float(m1_avg_stones)
+        stats[m2_name]['stones'] = float(m2_avg_stones)
+
+        print(f"\n--- Results ---")
+        print(f"Total Time : {time.time() - start_time:.2f} sec")
+        print(f"{m1_name} wins : {stats[m1_name]['wins']}")
+        print(f"{m2_name} wins : {stats[m2_name]['wins']}")
+        print(f"Draws      : {stats['draws']}")
+        print(f"-----------------")
+        print(f"{m1_name} avg stones : {m1_avg_stones:.1f}")
+        print(f"{m2_name} avg stones : {m2_avg_stones:.1f}")
+        print(f"{m1_name} avg Q val  : {np.mean(q1_all):.4f}")
+        print(f"{m2_name} avg Q val  : {np.mean(q2_all):.4f}")
+        print(f"-----------------")
+        return stats
+    finally:
+        for shm in shm_objects.values():
+            shm.close()
+            shm.unlink()
 
 if __name__ == "__main__":
-    m1_path = "./models/TF/3G.h5"
-    m1_name = "TF3"
-    m2_path = "./models/TF/MoE-2.keras"
-    m2_name = "MoE-2"
+    import argparse
+    parser = argparse.ArgumentParser()
+    parser.add_argument('--m1', type=str, default='./models/TF/M6-1.keras')
+    parser.add_argument('--m1_name', type=str, default='M6.1')
+    parser.add_argument('--m2', type=str, default='./models/TF/M6-2.keras')
+    parser.add_argument('--m2_name', type=str, default='M6.2')
+    parser.add_argument('--sims1', type=int, default=1000)
+    parser.add_argument('--sims2', type=int, default=100)
+    parser.add_argument('--games', type=int, default=20)
+    parser.add_argument('--puct1', type=float, default=1.0)
+    parser.add_argument('--puct2', type=float, default=1.0)
+    args = parser.parse_args()
 
-    games = 10
-    sims = 50
-
-    stats = run_comparison(m1_path, m1_name, m2_path, m2_name, games, sims, game_verbose=False, black_thinks_like_white=False)
-    print(f"Stats: {stats}")
+    stats = run_comparison_fast(args.m1, args.m1_name, args.m2, args.m2_name, args.games, args.sims1, args.sims2, workers=20, puct_1=args.puct1, puct_2=args.puct2)
+    print(f"\nFinal Stats: {stats}")

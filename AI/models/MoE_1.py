@@ -127,13 +127,13 @@ def build_model(config):
     policy_x = layers.Dense(d_model, activation='relu', name="policy_hidden")(x)
     policy_logits = layers.Dense(1, name="policy_logits")(policy_x)
     policy_logits = layers.Reshape((64,))(policy_logits)
-    policy_head = layers.Activation('softmax', name='policy', dtype='float32')(policy_logits)
+    policy_head = layers.Activation('softmax', name='p', dtype='float32')(policy_logits)
 
     # Value Head
     value_x = layers.Conv1D(8, 1, activation='relu')(x)
     value_x = layers.Flatten()(value_x)
     value_x = layers.Dense(128, activation='relu', name="value_hidden")(value_x)
-    value_head = layers.Dense(1, activation='tanh', name='value', dtype='float32')(value_x)
+    value_head = layers.Dense(1, activation='tanh', name='v', dtype='float32')(value_x)
     
     model = models.Model(inputs=inputs, outputs=[policy_head, value_head])
 

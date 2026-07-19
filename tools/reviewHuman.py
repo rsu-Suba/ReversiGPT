@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 import sys
 import os
 import argparse
@@ -7,14 +6,13 @@ import numpy as np
 import tensorflow as tf
 import math
 
-# Determine project root and add to path
 current_dir = os.path.dirname(os.path.abspath(__file__))
 project_root = os.path.abspath(os.path.join(current_dir, '..'))
 if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
 from AI.cpp.reversi_bitboard_cpp import ReversiBitboard
-from AI.cpp.reversi_mcts_cpp import MCTS  # Use C++ MCTS
+from AI.cpp.reversi_mcts_cpp import MCTS
 from AI.models.model_selector import try_load_model
 from AI.config_loader import load_config
 from AI.config import C_PUCT, R_SIMS_N, MCTS_PREDICT_BATCH_SIZE
@@ -32,7 +30,7 @@ def print_board(board_1d, legal_moves=None):
                 row_str += "⚪️"
             else:
                 if legal_moves and idx in legal_moves:
-                    row_str += "🟦" # Hint for legal move
+                    row_str += "🟦"
                 else:
                     row_str += "🟩"
         print(f"{r+1}{row_str}")
@@ -92,22 +90,17 @@ def main():
     parser.add_argument('--color', type=str, choices=['black', 'white', 'random'], default='random', help='Human player color')
     args = parser.parse_args()
 
-    # Resolve model path
     model_path = args.model
     if not os.path.isabs(model_path):
         model_path = os.path.join(project_root, model_path)
     
     print(f"Loading model from: {model_path}")
     
-    # Avoid config_loader parsing command line args automatically which causes error for file paths
     class DummyArgs:
         def __init__(self):
-            self.model = 'moe-2' # Default fallback
+            self.model = 'moe-2'
     
     try:
-        # First try to load config based on the filename stem if it matches a yaml key
-        # But here we are dealing with file paths, so we just load a default config as a fallback/base
-        # The model_selector.identify_architecture will likely handle the specifics for h5 files
         config = load_config(DummyArgs())
     except Exception as e:
         print(f"Warning: Could not load config (using default/none): {e}")
@@ -121,7 +114,6 @@ def main():
         print(f"Failed to load model: {e}")
         return
 
-    # Wrapper to bridge C++ MCTS and Keras Model
     class ModelWrapper:
         def __init__(self, model):
             self.model = model
@@ -134,22 +126,15 @@ def main():
             )
 
         def board_to_input_planes_tf(self, board_1d_tf, current_player_tf):
-            # board_1d_tf: [Batch, 64]
-            # current_player_tf: [Batch]
-            
             batch_size = tf.shape(board_1d_tf)[0]
-            board_2d = tf.reshape(board_1d_tf, (batch_size, 8, 8)) # [B, 8, 8]
+            board_2d = tf.reshape(board_1d_tf, (batch_size, 8, 8))
             
-            # Create masks
-            # player_tf is 1 or 2. board contains 1 (black), 2 (white).
-            # We need to broadcast player to [B, 8, 8]
             player_broadcast = tf.reshape(current_player_tf, (batch_size, 1, 1))
             player_broadcast = tf.tile(player_broadcast, [1, 8, 8])
             
             player_mask = tf.cast(tf.equal(board_2d, tf.cast(player_broadcast, tf.int8)), tf.float32)
             opponent_mask = tf.cast(tf.equal(board_2d, tf.cast(3 - player_broadcast, tf.int8)), tf.float32)
             
-            # Stack to [B, 8, 8, 2]
             return tf.stack([player_mask, opponent_mask], axis=-1)
 
         def _predict_tf(self, board_batch, player_batch):
@@ -158,22 +143,14 @@ def main():
             return policy, value
 
         def _predict_internal_cpp(self, board_batch_np, player_batch_np):
-            # board_batch_np: numpy array [B, 64] (int8)
-            # player_batch_np: list or numpy array [B]
-            
             board_tensor = tf.convert_to_tensor(board_batch_np, dtype=tf.int8)
-            # Ensure player is int32 for TF
             player_tensor = tf.convert_to_tensor(player_batch_np, dtype=tf.int32)
-            
             policy, value = self.predict_func(board_tensor, player_tensor)
             
             return policy.numpy(), value.numpy()
 
     wrapped_model = ModelWrapper(keras_model)
 
-    # Use C++ MCTS
-    # For human review, a smaller batch size (like 1 or 4) is better for search quality 
-    # than the large batch size used for parallel self-play.
     mcts_batch_size = 1 
     mcts_ai = MCTS(wrapped_model, C_PUCT, mcts_batch_size)
     
@@ -212,18 +189,14 @@ def main():
             move = get_human_move(legal_moves)
         else:
             print(f"AI is thinking ({args.sims} sims)...")
-            # C++ search: (board, player, num_simulations, add_noise)
-            # Returns MCTSNode (the root of the search)
             root_node = mcts_ai.search(game_board, current_player, args.sims, False)
             
-            # Find the best child from the root
             best_move = -1
             best_visits = -1
             best_q = 0.0
             
             children = root_node.children
             if children:
-                # Select the move with the most visits
                 best_move = max(children.keys(), key=lambda m: children[m].n_visits)
                 best_child = children[best_move]
                 best_visits = best_child.n_visits

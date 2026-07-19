@@ -38,9 +38,10 @@ bool MCTSNode::is_fully_expanded() {
 }
 
 void MCTSNode::update(double value) {
-    n_visits++;
-    sum_value += value;
-    q_value = sum_value / n_visits;
+    sum_value += (value + 1.0);
+    if (n_visits > 0) {
+        q_value = sum_value / n_visits;
+    }
     
     auto parent_shared = parent.lock();
     if (parent_shared) {
@@ -61,6 +62,9 @@ MCTS::MCTS(py::object model, double c_puct, int batch_size)
 
 std::shared_ptr<MCTSNode> MCTS::search(ReversiBitboard& board, int player, int num_simulations, bool add_noise) {
     root = std::make_shared<MCTSNode>(board, player);
+    root->n_visits++;
+    root->sum_value -= 1.0;
+    
     std::vector<std::shared_ptr<MCTSNode>> root_leaves;
     root_leaves.push_back(root);
     batch_predict(root_leaves);
@@ -73,10 +77,17 @@ std::shared_ptr<MCTSNode> MCTS::search(ReversiBitboard& board, int player, int n
         for (int b = 0; b < batch_size && sims_done < num_simulations; ++b) {
             auto node = root;
             std::vector<std::shared_ptr<MCTSNode>> path;
+
+            node->n_visits++;
+            node->sum_value -= 1.0;
+            node->q_value = node->sum_value / node->n_visits;
             path.push_back(node);
 
             while (node->is_fully_expanded() && !node->is_game_over) {
                 node = node->select_child(c_puct);
+                node->n_visits++;
+                node->sum_value -= 1.0;
+                node->q_value = node->sum_value / node->n_visits;
                 path.push_back(node);
             }
 
@@ -86,7 +97,6 @@ std::shared_ptr<MCTSNode> MCTS::search(ReversiBitboard& board, int player, int n
                 if (winner != 0) {
                     value = (winner == node->player) ? 1.0 : -1.0;
                 }
-                // Fix: Use recursive update instead of manual loop to avoid double-counting/cancellation
                 node->update(value);
                 
                 sims_done++;
@@ -111,7 +121,7 @@ void MCTS::batch_predict(const std::vector<std::shared_ptr<MCTSNode>>& leaf_node
     if (leaf_nodes.empty()) return;
 
     size_t batch_len = leaf_nodes.size();
-    py::array_t<int8_t> board_batch({(ssize_t)batch_len, (ssize_t)64});
+    py::array_t<int8_t> board_batch({(ssize_t)batch_len, (ssize_t)128});
     auto buf = board_batch.request();
     int8_t* ptr = (int8_t*)buf.ptr;
 
@@ -119,7 +129,12 @@ void MCTS::batch_predict(const std::vector<std::shared_ptr<MCTSNode>>& leaf_node
 
     for (size_t i = 0; i < batch_len; ++i) {
         std::vector<int8_t> vec = leaf_nodes[i]->game_board.board_to_numpy();
-        std::memcpy(ptr + i * 64, vec.data(), 64 * sizeof(int8_t));
+        std::memcpy(ptr + i * 128, vec.data(), 64 * sizeof(int8_t));
+        
+        std::vector<int> legal_moves = leaf_nodes[i]->get_legal_moves();
+        int8_t legal_arr[64] = {0};
+        for (int m : legal_moves) { legal_arr[m] = 1; }
+        std::memcpy(ptr + i * 128 + 64, legal_arr, 64 * sizeof(int8_t));
         
         player_batch.append(leaf_nodes[i]->player);
     }

@@ -24,16 +24,21 @@ from AI.config import (
     CURRENT_GENERATION_DATA_SUBDIR,
     SAVE_DATA_EVERY_N_GAMES,
     SELF_PLAY_MODEL_PATH,
-    MCTS_PREDICT_BATCH_SIZE
+    MCTS_PREDICT_BATCH_SIZE,
+    MODELS_DIR
 )
-import AI.models.MoE_2 as dynamic_moe_model
-from AI.training.scheduler import WarmupCosineDecay
 
 try:
     config = load_config()
     print(f"Using model configuration: {config['model_name']}")
-    print(f"Model path: {SELF_PLAY_MODEL_PATH}")
-    IS_MOE = 'moe' in config['model_name'].lower()
+    main_model_path = config.get('model_save_path', SELF_PLAY_MODEL_PATH)
+    print(f"Model path: {main_model_path}")
+    
+    OPPONENT_POOL = [
+        {"name": config['model_name'], "path": main_model_path, "prob": 1.0},
+        {"name": "Rd", "path": "random", "prob": 0.0},
+    ]
+    IS_MOE = 'm' in config['model_name'].lower()
     
 except Exception as e:
     print(f"Config loading failed: {e}. Falling back to default AI.config settings.")
@@ -51,39 +56,43 @@ global_shm_input_player = None
 global_shm_output_policy = None
 global_shm_output_value = None
 global_shm_status = None
+global_shm_counts = None
+global_shm_input_model_idx = None
 
 def create_shm_array(shm, shape, dtype):
     return np.ndarray(shape, dtype=dtype, buffer=shm.buf)
 
 
-def prediction_worker(model_path, shm_names, shapes, stop_event, is_moe=False):
-    import tensorflow as tf
-    import keras
-    from keras import mixed_precision
-
-    if is_moe:
-        # from AI.models.MoE_1 import DynamicAssembly, TokenAndPositionEmbedding
-        print("[PredictionWorker] Using MoE architecture (AI.models.MoE_2)")
-    else:
-        from AI.models.transformer import TransformerBlock, TokenAndPositionEmbedding
-        print("[PredictionWorker] Using Standard Transformer architecture (AI.models.transformer)")
-    
+def prediction_worker(model_pool, shm_names, shapes, stop_event):
     os.environ['TF_CPP_MIN_LOG_LEVEL']='3'
+    import tensorflow as tf
+    from keras import mixed_precision
+    import sys
+    sys.path.append(os.path.abspath(os.path.join(os.path.dirname(__file__), '..')))
+    from AI.models.model_selector import try_load_model
+
     mixed_precision.set_global_policy('mixed_float16')
 
-    def board_to_input_planes_tf(board_1d_batch_tf, current_player_batch_tf):
+    def board_to_input_planes_tf(board_1d_batch_tf, current_player_batch_tf, is_3_plane=True):
         batch_size = tf.shape(board_1d_batch_tf)[0]
         player_plane = tf.zeros((batch_size, 8, 8), dtype=tf.float32)
         opponent_plane = tf.zeros((batch_size, 8, 8), dtype=tf.float32)
-        board_2d_batch_tf = tf.reshape(board_1d_batch_tf, (batch_size, 8, 8))
-        current_player_batch_expanded = tf.expand_dims(tf.expand_dims(current_player_batch_tf, -1), -1)
+        
+        board_2d_batch_tf = tf.reshape(board_1d_batch_tf[:, :64], (batch_size, 8, 8))
+        legal_2d_batch_tf = tf.reshape(board_1d_batch_tf[:, 64:], (batch_size, 8, 8))
+        
+        current_player_batch_expanded = tf.expand_dims(tf.expand_dims(tf.cast(current_player_batch_tf, tf.int8), -1), -1)
         current_player_mask = tf.cast(tf.equal(board_2d_batch_tf, current_player_batch_expanded), tf.float32)
         opponent_player_mask = tf.cast(tf.equal(board_2d_batch_tf, 3 - current_player_batch_expanded), tf.float32)
 
         player_plane += current_player_mask
         opponent_plane += opponent_player_mask
-
-        return tf.stack([player_plane, opponent_plane], axis=-1)
+        
+        if is_3_plane:
+            legal_plane = tf.cast(legal_2d_batch_tf, tf.float32)
+            return tf.stack([player_plane, opponent_plane, legal_plane], axis=-1)
+        else:
+            return tf.stack([player_plane, opponent_plane], axis=-1)
 
     shm_input_board = shared_memory.SharedMemory(name=shm_names['input_board'])
     shm_input_player = shared_memory.SharedMemory(name=shm_names['input_player'])
@@ -91,52 +100,86 @@ def prediction_worker(model_path, shm_names, shapes, stop_event, is_moe=False):
     shm_output_value = shared_memory.SharedMemory(name=shm_names['output_value'])
     shm_status = shared_memory.SharedMemory(name=shm_names['status'])
     shm_counts = shared_memory.SharedMemory(name=shm_names['counts'])
+    shm_input_model_idx = shared_memory.SharedMemory(name=shm_names['input_model_idx'])
+    
     np_input_board = create_shm_array(shm_input_board, shapes['input_board'], np.int8)
     np_input_player = create_shm_array(shm_input_player, shapes['input_player'], np.int32)
     np_output_policy = create_shm_array(shm_output_policy, shapes['output_policy'], np.float32)
     np_output_value = create_shm_array(shm_output_value, shapes['output_value'], np.float32)
     np_status = create_shm_array(shm_status, shapes['status'], np.int8)
     np_counts = create_shm_array(shm_counts, shapes['counts'], np.int32)
+    np_input_model_idx = create_shm_array(shm_input_model_idx, shapes['input_model_idx'], np.int32)
 
     gpus = tf.config.experimental.list_physical_devices('GPU')
     if gpus:
         try:
             for gpu in gpus:
                 tf.config.experimental.set_memory_growth(gpu, True)
-            logical_gpus = tf.config.experimental.list_logical_devices('GPU')
-            print(f"[PredictionWorker] {len(gpus)} Physical GPUs, {len(logical_gpus)} Logical GPUs")
         except RuntimeError as e:
             print(f"[PredictionWorker] GPU Config Error: {e}")
 
-    print(f"[PredictionWorker] Loading model from {model_path}...")
-    try:
-        # custom_objects = {'TokenAndPositionEmbedding': TokenAndPositionEmbedding, 'TransformerBlock': TransformerBlock}
-        custom_objects = {
-            'TokenAndPositionEmbedding': dynamic_moe_model.TokenAndPositionEmbedding,
-            'MHA': dynamic_moe_model.MHA,
-            'FFN': dynamic_moe_model.FFN,
-            'DynamicAssembly': dynamic_moe_model.DynamicAssembly,
-            'WarmupCosineDecay': WarmupCosineDecay
-        }
-        model = tf.keras.models.load_model(model_path, custom_objects=custom_objects, compile=False)
-    except Exception as e:
-        print(f"[PredictionWorker] FATAL: Model load error: {e}")
-        traceback.print_exc()
-        return
-
     MAX_BATCH_SIZE = NUM_PARALLEL_GAMES * MCTS_PREDICT_BATCH_SIZE
 
-    @tf.function(
-        input_signature=[
-            tf.TensorSpec(shape=[MAX_BATCH_SIZE, 64], dtype=tf.int8),
-            tf.TensorSpec(shape=[MAX_BATCH_SIZE], dtype=tf.int32)
-        ],
-        jit_compile=True
-    )
-    def predict_step(board_batch, player_batch):
-        input_planes = board_to_input_planes_tf(tf.cast(board_batch, tf.int32), tf.cast(player_batch, tf.int32))
-        policy, value = model(input_planes, training=False)
-        return policy, tf.squeeze(value, axis=-1)
+    models_dict = {}
+    predict_funcs = {}
+    from AI.config_loader import load_config
+
+    class DummyArgs:
+        def __init__(self, p):
+            import os
+            basename = os.path.basename(p).lower()
+            if "moe-1" in basename or "m1" in basename:
+                self.model = "m1"
+            elif "m2-1" in basename:
+                self.model = "m2_1"
+            elif "m2" in basename:
+                self.model = "m2"
+            elif "nano" in basename:
+                self.model = "nano"
+            else:
+                self.model = "m2"
+
+    for i, m_info in enumerate(model_pool):
+        p = m_info["path"]
+        if p.lower() == "random" or m_info.get("prob", 1.0) == 0.0:
+            continue
+        print(f"[PredictionWorker] Loading model {i} from {p}...")
+        args = DummyArgs(p)
+        config = load_config(args)
+        try:
+            m_obj = try_load_model(p, None)
+            models_dict[i] = m_obj
+            num_inputs = len(m_obj.inputs) if hasattr(m_obj, 'inputs') else 1
+
+            def make_predict_step(model_obj, n_inp):
+                input_shape = model_obj.inputs[0].shape
+                is_3_plane = (input_shape[-1] == 3)
+                
+                @tf.function(
+                    input_signature=[
+                        tf.TensorSpec(shape=[None, 128], dtype=tf.int8),
+                        tf.TensorSpec(shape=[None], dtype=tf.int32)
+                    ],
+                    jit_compile=True
+                )
+                def step(b, p_batch):
+                    planes = board_to_input_planes_tf(b, p_batch, is_3_plane)
+                    if n_inp == 1: out = model_obj(planes, training=False)
+                    else:
+                        dummy = [planes] + [tf.zeros_like(planes) for _ in range(n_inp - 1)]
+                        out = model_obj(dummy, training=False)
+                    
+                    policy = out[0]
+                    value = out[1]
+                    if len(value.shape) == 1 or value.shape[-1] == 1:
+                        value = tf.reshape(value, [-1, 1])
+                        value = tf.concat([value, value], axis=-1)
+                    return policy, value
+                return step
+
+            predict_funcs[i] = make_predict_step(m_obj, num_inputs)
+        except Exception as e:
+            print(f"[PredictionWorker] FATAL: Model load error for {p}: {e}")
 
     print("[PredictionWorker] Ready. Starting shared memory polling loop.")
 
@@ -149,8 +192,7 @@ def prediction_worker(model_path, shm_names, shapes, stop_event, is_moe=False):
 
         if num_ready > 0:
             start_wait = time.time()
-            while num_ready < NUM_PARALLEL_GAMES and (time.time() - start_wait) < 0.015:
-                time.sleep(0.0005)
+            while num_ready < int(NUM_PARALLEL_GAMES * 0.6) and (time.time() - start_wait) < 0.002:
                 ready_indices = np.where(np_status == STATUS_REQ_READY)[0]
                 num_ready = len(ready_indices)
 
@@ -164,69 +206,68 @@ def prediction_worker(model_path, shm_names, shapes, stop_event, is_moe=False):
                  batch_utilization_stats = []
                  last_log_time = time.time()
             
-            batch_counts = np_counts[ready_indices]
-            total_boards = []
-            total_players = []
-            worker_map = []
-            
-            current_idx = 0
-            total_samples = 0
-            
-            for i, worker_idx in enumerate(ready_indices):
-                count = batch_counts[i]
+            model_groups = {}
+            for worker_idx in ready_indices:
+                m_id = np_input_model_idx[worker_idx]
+                count = np_counts[worker_idx]
                 if count <= 0 or count > MCTS_PREDICT_BATCH_SIZE:
-                    # print(f"[PredictionWorker] Invalid batch count {count} for worker {worker_idx}. Skipping.")
                     np_status[worker_idx] = STATUS_ERROR
                     continue
-                    
-                b = np_input_board[worker_idx, :count, :]
-                p = np_input_player[worker_idx, :count]
+                if m_id not in model_groups: model_groups[m_id] = []
+                model_groups[m_id].append((worker_idx, count))
                 
-                total_boards.append(b)
-                total_players.append(p)
-                worker_map.append((worker_idx, current_idx, count))
-                current_idx += count
-                total_samples += count
-            
-            if not total_boards:
-                 continue
+            for m_id, group in model_groups.items():
+                if m_id not in predict_funcs:
+                    for w_idx, _ in group: np_status[w_idx] = STATUS_ERROR
+                    continue
+                    
+                total_boards = []
+                total_players = []
+                worker_map = []
+                current_idx = 0
+                total_samples = 0
+                for w_idx, count in group:
+                    b = np_input_board[w_idx, :count, :]
+                    p = np_input_player[w_idx, :count]
+                    total_boards.append(b)
+                    total_players.append(p)
+                    worker_map.append((w_idx, current_idx, count))
+                    current_idx += count
+                    total_samples += count
+                    
+                combined_boards = np.concatenate(total_boards, axis=0)
+                combined_players = np.concatenate(total_players, axis=0)
+                actual_batch_size = combined_boards.shape[0]
+                
+                target_batch_size = 1
+                while target_batch_size < actual_batch_size:
+                    target_batch_size *= 2
+                
+                if target_batch_size > MAX_BATCH_SIZE:
+                    target_batch_size = MAX_BATCH_SIZE
 
-            combined_boards = np.concatenate(total_boards, axis=0)
-            combined_players = np.concatenate(total_players, axis=0)
-            
-            pad_size = MAX_BATCH_SIZE - total_samples
-            if pad_size > 0:
-                pad_boards = np.zeros((pad_size, 64), dtype=np.int8)
-                pad_players = np.zeros((pad_size,), dtype=np.int32)
-                combined_boards = np.concatenate([combined_boards, pad_boards], axis=0)
-                combined_players = np.concatenate([combined_players, pad_players], axis=0)
-            elif pad_size < 0:
-                print(f"[PredictionWorker] FATAL: Batch size {total_samples} exceeds MAX {MAX_BATCH_SIZE}")
-                for worker_idx, _, _ in worker_map: np_status[worker_idx] = STATUS_ERROR
-                continue
-
-            try:
-                policy_batch, value_batch = predict_step(combined_boards, combined_players)
+                if actual_batch_size < target_batch_size:
+                    pad_size = target_batch_size - actual_batch_size
+                    b_pad = np.zeros((pad_size, 128), dtype=np.int8)
+                    p_pad = np.ones((pad_size,), dtype=np.int32)
+                    combined_boards = np.concatenate([combined_boards, b_pad], axis=0)
+                    combined_players = np.concatenate([combined_players, p_pad], axis=0)
                 
-                policy_np = policy_batch.numpy()
-                value_np = value_batch.numpy()
-            
-                for worker_idx, start_idx, count in worker_map:
-                    p_slice = policy_np[start_idx : start_idx + count]
-                    v_slice = value_np[start_idx : start_idx + count]
+                try:
+                    policy_batch, value_batch = predict_funcs[m_id](combined_boards, combined_players)
+                    policy_np = policy_batch.numpy()[:actual_batch_size]
+                    value_np = value_batch.numpy()[:actual_batch_size]
                     
-                    np_output_policy[worker_idx, :count, :] = p_slice
-                    np_output_value[worker_idx, :count] = v_slice
-                    
-                    np_status[worker_idx] = STATUS_RES_READY
+                    for w_idx, start_idx, count in worker_map:
+                        np_output_policy[w_idx, :count, :] = policy_np[start_idx:start_idx+count, :]
+                        np_output_value[w_idx, :count, :] = value_np[start_idx:start_idx+count, :]
+                        np_status[w_idx] = STATUS_RES_READY
+                except Exception as e:
+                    print(f"Prediction error for model {m_id}: {e}")
+                    for w_idx, _, _ in worker_map: np_status[w_idx] = STATUS_ERROR
                 
-            except Exception as e:
-                print(f"[PredictionWorker] Inference Error: {e}")
-                traceback.print_exc()
-                for worker_idx, _, _ in worker_map:
-                     np_status[worker_idx] = STATUS_ERROR
         else:
-            time.sleep(0.0005)
+            time.sleep(0.00005)
 
     shm_input_board.close()
     shm_input_player.close()
@@ -279,10 +320,10 @@ class RemoteModelWrapper:
                 self.shm_status_view[self.worker_id] = STATUS_IDLE
                 raise RuntimeError(f"Worker {self.worker_id}: Timed out waiting for prediction server (60s).")
             
-            time.sleep(0.0005)
+            time.sleep(0.00005)
 
         policy = self.shm_output_policy_view[self.worker_id, :batch_len, :].copy()
-        value = self.shm_output_value_view[self.worker_id, :batch_len].copy()
+        value = self.shm_output_value_view[self.worker_id, :batch_len, 0].copy() # Return 1D array
         
         self.shm_status_view[self.worker_id] = STATUS_IDLE
         
@@ -290,7 +331,7 @@ class RemoteModelWrapper:
 
 global_shm_objects = []
 
-def worker_init(id_queue, shm_names, shapes):
+def worker_init(id_q, shm_names, shapes):
     global global_worker_id
     global global_shm_input_board
     global global_shm_input_player
@@ -298,37 +339,30 @@ def worker_init(id_queue, shm_names, shapes):
     global global_shm_output_value
     global global_shm_status
     global global_shm_counts
-    global global_shm_objects
+    global global_shm_input_model_idx
 
-    try:
-        global_worker_id = id_queue.get()
-        # print(f"Worker {os.getpid()} assigned ID: {global_worker_id}", flush=True)
-    except Exception as e:
-        print(f"FATAL: Worker {os.getpid()} could not get worker ID: {e}", flush=True)
-        raise e
+    global_worker_id = id_q.get()
 
-    try:
-        shm_input_board = shared_memory.SharedMemory(name=shm_names['input_board'])
-        shm_input_player = shared_memory.SharedMemory(name=shm_names['input_player'])
-        shm_output_policy = shared_memory.SharedMemory(name=shm_names['output_policy'])
-        shm_output_value = shared_memory.SharedMemory(name=shm_names['output_value'])
-        shm_status = shared_memory.SharedMemory(name=shm_names['status'])
-        shm_counts = shared_memory.SharedMemory(name=shm_names['counts'])
-        
-        global_shm_objects.extend([
-            shm_input_board, shm_input_player, shm_output_policy, 
-            shm_output_value, shm_status, shm_counts
-        ])
+    shm_input_board = shared_memory.SharedMemory(name=shm_names['input_board'])
+    shm_input_player = shared_memory.SharedMemory(name=shm_names['input_player'])
+    shm_output_policy = shared_memory.SharedMemory(name=shm_names['output_policy'])
+    shm_output_value = shared_memory.SharedMemory(name=shm_names['output_value'])
+    shm_status = shared_memory.SharedMemory(name=shm_names['status'])
+    shm_counts = shared_memory.SharedMemory(name=shm_names['counts'])
+    shm_input_model_idx = shared_memory.SharedMemory(name=shm_names['input_model_idx'])
 
-        global_shm_input_board = create_shm_array(shm_input_board, shapes['input_board'], np.int8)
-        global_shm_input_player = create_shm_array(shm_input_player, shapes['input_player'], np.int32)
-        global_shm_output_policy = create_shm_array(shm_output_policy, shapes['output_policy'], np.float32)
-        global_shm_output_value = create_shm_array(shm_output_value, shapes['output_value'], np.float32)
-        global_shm_status = create_shm_array(shm_status, shapes['status'], np.int8)
-        global_shm_counts = create_shm_array(shm_counts, shapes['counts'], np.int32)
-    except Exception as e:
-        print(f"FATAL: Worker {global_worker_id} shared memory attach failed: {e}", flush=True)
-        raise e
+    global_shm_objects.extend([
+        shm_input_board, shm_input_player, shm_output_policy,
+        shm_output_value, shm_status, shm_counts, shm_input_model_idx
+    ])
+
+    global_shm_input_board = create_shm_array(shm_input_board, shapes['input_board'], np.int8)
+    global_shm_input_player = create_shm_array(shm_input_player, shapes['input_player'], np.int32)
+    global_shm_output_policy = create_shm_array(shm_output_policy, shapes['output_policy'], np.float32)
+    global_shm_output_value = create_shm_array(shm_output_value, shapes['output_value'], np.float32)
+    global_shm_status = create_shm_array(shm_status, shapes['status'], np.int8)
+    global_shm_counts = create_shm_array(shm_counts, shapes['counts'], np.int32)
+    global_shm_input_model_idx = create_shm_array(shm_input_model_idx, shapes['input_model_idx'], np.int32)
 
 
 def run_self_play_game_worker(game_id, sims_n, c_puct):
@@ -349,8 +383,10 @@ def run_self_play_game_worker(game_id, sims_n, c_puct):
             f.write(str(os.getpid()))
     except OSError:
         pass
-        
-    print(f"G{game_id}: Game start", flush=True)
+    
+    if game_id <= NUM_PARALLEL_GAMES:
+        print(f"G{game_id}: Game start", flush=True)
+
     random.seed(seed)
     np.random.seed(seed)
     
@@ -360,10 +396,26 @@ def run_self_play_game_worker(game_id, sims_n, c_puct):
         print(f"G{game_id}: Remote Model init error: {e}")
         return None
 
+    worker_id = global_worker_id
     game_board = ReversiBitboard()
     game_board.history = []
     current_player = 1
     game_board.current_player = current_player
+
+    probs = [info['prob'] for info in OPPONENT_POOL]
+    chosen_idx = np.random.choice(len(OPPONENT_POOL), p=probs)
+    
+    if random.choice([True, False]):
+        model_black_idx = 0
+        model_white_idx = chosen_idx
+    else:
+        model_black_idx = chosen_idx
+        model_white_idx = 0
+        
+    is_black_random = (OPPONENT_POOL[model_black_idx]['path'] == 'random')
+    is_white_random = (OPPONENT_POOL[model_white_idx]['path'] == 'random')
+    
+    opponent_name = OPPONENT_POOL[chosen_idx]['name']
 
     try:
         mcts_ai = MCTS_CPP(model_wrapper, c_puct=c_puct, batch_size=MCTS_PREDICT_BATCH_SIZE)
@@ -381,51 +433,90 @@ def run_self_play_game_worker(game_id, sims_n, c_puct):
             current_player = game_board.current_player
             continue
 
-        add_noise = len(game_board.history) < 12
-        root_node = mcts_ai.search(game_board, current_player, sims_n, add_noise)
-
         policy_target = np.zeros(64, dtype=np.float32)
-        if root_node.children:
-            total_visits = sum(child.n_visits for child in root_node.children.values())
-            if total_visits > 0:
-                for move, child in root_node.children.items():
-                    policy_target[move] = child.n_visits / total_visits
-
-        game_history.append({
-            'board': game_board.board_to_numpy().tolist(),
-            'player': current_player,
-            'policy': policy_target.tolist()
-        })
-
-        if len(game_board.history) < 12:
-            moves = list(root_node.children.keys())
-            visits = [child.n_visits for child in root_node.children.values()]
-            if sum(visits) == 0:
-                best_move = random.choice(legal_moves)
-            else:
-                probabilities = np.array(visits, dtype=np.float32) / sum(visits)
-                best_move = np.random.choice(moves, p=probabilities)
+        
+        current_m_idx = model_black_idx if current_player == 1 else model_white_idx
+        is_random = is_black_random if current_player == 1 else is_white_random
+        
+        if is_random:
+            best_move = random.choice(legal_moves)
+            policy = [0.0]*64
+            policy[best_move] = 1.0
         else:
-            best_move = max(root_node.children.items(), key=lambda item: item[1].n_visits)[0]
+            global_shm_input_model_idx[worker_id] = current_m_idx
+            add_noise = len(game_board.history) < 12
+            root_node = mcts_ai.search(game_board, current_player, sims_n, add_noise)
+            if root_node.children:
+                total_visits = sum(child.n_visits for child in root_node.children.values())
+                if total_visits > 0:
+                    for move, child in root_node.children.items():
+                        policy_target[move] = child.n_visits / total_visits
+
+                if game_id == 1 and len(game_board.history) in [10, 20, 30, 40, 50]:
+                    print(f"\n--- Game 1, Turn {len(game_board.history)} ---", flush=True)
+                    sorted_visits = sorted([c.n_visits for c in root_node.children.values()], reverse=True)
+                    for v in sorted_visits:
+                        print(v, flush=True)
+
+            if len(game_board.history) < 12:
+                moves = list(root_node.children.keys())
+                visits = [child.n_visits for child in root_node.children.values()]
+                if sum(visits) == 0:
+                    best_move = random.choice(legal_moves)
+                else:
+                    probabilities = np.array(visits, dtype=np.float32) / sum(visits)
+                    best_move = np.random.choice(moves, p=probabilities)
+            else:
+                best_move = max(root_node.children.items(), key=lambda item: item[1].n_visits)[0]
+
+        if not is_random:
+            game_history.append({
+                'board': game_board.board_to_numpy().tolist(),
+                'player': current_player,
+                'legal_moves': legal_moves,
+                'policy': policy_target.tolist()
+            })
 
         game_board.apply_move(best_move)
         current_player = game_board.current_player
 
-    winner = game_board.get_winner()
+    final_board_np = game_board.board_to_numpy()
+    black_count = np.sum(final_board_np == 1)
+    white_count = np.sum(final_board_np == 2)
+    
+    if black_count > white_count:
+        winner = 1
+    elif white_count > black_count:
+        winner = 2
+    else:
+        winner = 0
+        
+    if winner == 1:
+        black_count += 64 - (black_count + white_count)
+    elif winner == 2:
+        white_count += 64 - (black_count + white_count)
     
     end_time = time.time()
     duration = end_time - start_time
     end_time_str = datetime.fromtimestamp(end_time).strftime('%Y-%m-%d %H:%M:%S')
 
-    print(f"G{game_id}: Game finish, winner: {winner}. Time: {duration:.2f}s. Finished at: {end_time_str}", flush=True)
+    print(f"G{game_id} [vs {opponent_name}]: Finish, B:{black_count} W:{white_count} (Winner:{winner}). Time: {duration:.2f}s", flush=True)
     
-    for record in game_history:
+    num_turns = len(game_history)
+    final_board_list = final_board_np.tolist()
+
+    stone_diff_ratio = abs(black_count - white_count) / 64.0
+
+    for t in range(num_turns):
+        record = game_history[t]
+        p_color = record['player']
+        
         if winner == 0:
-            record['value'] = 0.0
-        elif record['player'] == winner:
-            record['value'] = 1.0
+            record['value'] = [0.0, 0.0]
+        elif p_color == winner:
+            record['value'] = [1.0, stone_diff_ratio]
         else:
-            record['value'] = -1.0
+            record['value'] = [-1.0, -stone_diff_ratio]
             
     return game_history
 
@@ -448,12 +539,13 @@ def run_self_play():
     os.makedirs(generation_data_path, exist_ok=True)
 
     shapes = {
-        'input_board': (NUM_PARALLEL_GAMES, MCTS_PREDICT_BATCH_SIZE, 64),
+        'input_board': (NUM_PARALLEL_GAMES, MCTS_PREDICT_BATCH_SIZE, 128),
         'input_player': (NUM_PARALLEL_GAMES, MCTS_PREDICT_BATCH_SIZE),
         'output_policy': (NUM_PARALLEL_GAMES, MCTS_PREDICT_BATCH_SIZE, 64),
-        'output_value': (NUM_PARALLEL_GAMES, MCTS_PREDICT_BATCH_SIZE),
+        'output_value': (NUM_PARALLEL_GAMES, MCTS_PREDICT_BATCH_SIZE, 2),
         'status': (NUM_PARALLEL_GAMES,),
-        'counts': (NUM_PARALLEL_GAMES,)
+        'counts': (NUM_PARALLEL_GAMES,),
+        'input_model_idx': (NUM_PARALLEL_GAMES,)
     }
 
     dtypes = {
@@ -462,7 +554,8 @@ def run_self_play():
         'output_policy': np.float32,
         'output_value': np.float32,
         'status': np.int8,
-        'counts': np.int32
+        'counts': np.int32,
+        'input_model_idx': np.int32
     }
 
     shm_objects = {}
@@ -485,12 +578,18 @@ def run_self_play():
         stop_event = ctx.Event()
         pred_process = ctx.Process(
             target=prediction_worker, 
-            args=(SELF_PLAY_MODEL_PATH, shm_names, shapes, stop_event, IS_MOE)
+            args=(OPPONENT_POOL, shm_names, shapes, stop_event)
         )
         pred_process.start()
         
-        print("Waiting for Prediction Server to initialize (10s)...")
-        time.sleep(10) 
+        print("Waiting for Prediction Server to initialize...")
+        _wait_start = time.time()
+        while (time.time() - _wait_start) < 30:
+            if np.any(np_status_check := np.frombuffer(
+                    shm_objects['status'].buf, dtype=np.int8)) is not None:
+                break
+            time.sleep(0.1)
+        time.sleep(3)
 
         with ctx.Pool(NUM_PARALLEL_GAMES, initializer=worker_init, initargs=(id_queue, shm_names, shapes)) as pool:
             game_args = [(i + 1, SIMS_N, C_PUCT) for i in range(TOTAL_GAMES)]
@@ -507,6 +606,7 @@ def run_self_play():
                     data_time = int(time.time())
                     data_filename = f"{data_time}.msgpack"
                     data_filepath = os.path.join(generation_data_path, data_filename)
+                    os.makedirs(generation_data_path, exist_ok=True)
                     with open(data_filepath, "wb") as f:
                         msgpack.pack(game_results_buffer, f)
                     print(f"{len(game_results_buffer)} states from {games_played} games saved -> {data_filepath}")
@@ -544,6 +644,7 @@ def run_self_play():
         final_timestamp = int(time.time())
         final_data_filename = f"{final_timestamp}.msgpack"
         final_data_filepath = os.path.join(generation_data_path, final_data_filename)
+        os.makedirs(generation_data_path, exist_ok=True)
         with open(final_data_filepath, "wb") as f:
             msgpack.pack(game_results_buffer, f)
         print(f"Final save: {len(game_results_buffer)} states saved -> {final_data_filepath}")

@@ -13,11 +13,9 @@ class WarmupCosineDecay(tf.keras.optimizers.schedules.LearningRateSchedule):
     def __call__(self, step):
         step = tf.cast(step, tf.float32)
         
-        # 1. Warmup phase
         def warmup():
             return self.initial_learning_rate * (step / self.warmup_steps)
         
-        # 2. Cosine Decay phase
         def cosine_decay():
             completed_fraction = (step - self.warmup_steps) / (self.decay_steps - self.warmup_steps)
             completed_fraction = tf.minimum(1.0, completed_fraction)
