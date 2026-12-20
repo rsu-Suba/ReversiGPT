@@ -38,6 +38,7 @@ bool MCTSNode::is_fully_expanded() {
 }
 
 void MCTSNode::update(double value) {
+    // Revert virtual loss (-1.0) and apply real value
     sum_value += (value + 1.0);
     if (n_visits > 0) {
         q_value = sum_value / n_visits;
@@ -62,6 +63,8 @@ MCTS::MCTS(py::object model, double c_puct, int batch_size)
 
 std::shared_ptr<MCTSNode> MCTS::search(ReversiBitboard& board, int player, int num_simulations, bool add_noise) {
     root = std::make_shared<MCTSNode>(board, player);
+    
+    // Apply initial virtual loss for the root evaluation
     root->n_visits++;
     root->sum_value -= 1.0;
     
@@ -77,7 +80,8 @@ std::shared_ptr<MCTSNode> MCTS::search(ReversiBitboard& board, int player, int n
         for (int b = 0; b < batch_size && sims_done < num_simulations; ++b) {
             auto node = root;
             std::vector<std::shared_ptr<MCTSNode>> path;
-
+            
+            // Apply virtual loss to root
             node->n_visits++;
             node->sum_value -= 1.0;
             node->q_value = node->sum_value / node->n_visits;
@@ -85,6 +89,7 @@ std::shared_ptr<MCTSNode> MCTS::search(ReversiBitboard& board, int player, int n
 
             while (node->is_fully_expanded() && !node->is_game_over) {
                 node = node->select_child(c_puct);
+                // Apply virtual loss during traversal
                 node->n_visits++;
                 node->sum_value -= 1.0;
                 node->q_value = node->sum_value / node->n_visits;

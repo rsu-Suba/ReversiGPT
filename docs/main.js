@@ -8,39 +8,44 @@ const whiteScoreSpan = document.getElementById("white-score");
 const gameMessage = document.getElementById("game-message");
 const tempMessage = document.getElementById("temp-message");
 const resetButton = document.getElementById("reset-button");
-const reviewButton = document.getElementById("review-button");
 const mainOverlay = document.getElementById("main-overlay");
-
+const debugOverlay = document.getElementById("debug-overlay");
+// Settings Elements
 const settingsToggle = document.getElementById("settings-button");
 const settingsPanel = document.getElementById("settings-panel");
+const optBlack = document.getElementById("opt-black");
+const optWhite = document.getElementById("opt-white");
 const optHeatmap = document.getElementById("opt-heatmap");
 const optLines = document.getElementById("opt-lines");
 const optLegal = document.getElementById("opt-legal");
 
+const resetBtn = document.getElementById("reset-button");
+const reviewButton = document.getElementById("review-button");
 const debugView = document.getElementById("debug-view");
+const debugCloseBtn = document.getElementById("debug-close");
 const debugStartBtn = document.getElementById("debug-start");
 const debugPrevBtn = document.getElementById("debug-prev");
 const debugNextBtn = document.getElementById("debug-next");
 const debugEndBtn = document.getElementById("debug-end");
-const debugCloseBtn = document.getElementById("debug-close");
-const debugCounter = document.getElementById("debug-counter");
-const debugBoardLeft = document.getElementById("debug-board-left");
-const debugBoardRight = document.getElementById("debug-board-right");
-const debugOverlay = document.getElementById("debug-overlay");
 
+// Future Prediction Elements
+const futureView = document.getElementById("future-view");
+
+
+let isThinking = false;
 let gameBoard;
-let aiModel;
-let humanPlayer;
-let replayIndex = 0;
+const loadedModels = {};
 
 let settings = {
     heatmap: true,
     lines: true,
     legalMoves: true,
+    black: "human", // human, m2_1, moe1
+    white: "m2_1"
 };
 
-const MCTS_SIMS = 30;
-const MCTS_PUCT = 1.3;
+const MCTS_SIMS = 20;
+const MCTS_PUCT = 1.41;
 
 async function initGame() {
     await tf.ready();
@@ -48,12 +53,11 @@ async function initGame() {
     initSettingsListeners();
 
     gameBoard = new OthelloBoard();
-    await loadModel();
+    
+    // Preload required models
+    await ensureModelsLoaded();
 
     console.log(`AI Configuration: Sims=${MCTS_SIMS}, PUCT=${MCTS_PUCT}`);
-
-    humanPlayer = Math.random() < 0.5 ? 1 : 2;
-    gameBoard.currentPlayer = 1;
 
     renderBoard();
     updateGameInfo();
@@ -61,16 +65,63 @@ async function initGame() {
     reviewButton.style.display = "none";
     debugView.classList.add("hidden");
 
-    if (gameBoard.currentPlayer !== humanPlayer) {
-        setTimeout(makeAIMove, 0);
+    // Initialize empty future boards
+
+
+    checkNextMove();
+}
+
+async function ensureModelsLoaded() {
+    const needed = new Set();
+    if (settings.black !== 'human') needed.add(settings.black);
+    if (settings.white !== 'human') needed.add(settings.white);
+
+    for (const modelId of needed) {
+        if (!loadedModels[modelId]) {
+            await loadModel(modelId);
+        }
     }
 }
 
-async function loadModel() {
-    if (aiModel) return;
-    console.log("Loading AI model...");
-    aiModel = await tf.loadGraphModel("./tfjs_model/model.json");
-    console.log("AI model loaded.");
+async function loadModel(modelId) {
+    if (loadedModels[modelId]) return;
+
+    let modelPath;
+        if (modelId === "m2_1") {
+            modelPath = "./tfjs/M2_1/model.json";
+        } else {
+            modelPath = "./tfjs_moe1/model.json";
+        }
+
+    console.log(`Loading AI model (${modelId}) from ${modelPath}...`);
+    try {
+        showTempMessage(`Loading ${modelId}...`);
+        
+        // We now use loadGraphModel for all models as it's the most robust
+        const model = await tf.loadGraphModel(modelPath);
+        loadedModels[modelId] = model;
+        console.log(`AI model (${modelId}) loaded.`);
+    } catch (e) {
+        console.error(`Failed to load model ${modelId}:`, e);
+        showTempMessage(`Failed to load ${modelId}!`);
+    }
+}
+
+function isHumanTurn() {
+    if (gameBoard.isGameOver()) return false;
+    const playerType = gameBoard.currentPlayer === 1 ? settings.black : settings.white;
+    return playerType === "human";
+}
+
+function checkNextMove() {
+    if (gameBoard.isGameOver()) return;
+    
+    if (!isHumanTurn()) {
+        // AI Turn
+        if (!isThinking) {
+            setTimeout(makeAIMove, 1); // Small delay for visual pacing
+        }
+    }
 }
 
 function renderBoard() {
@@ -78,6 +129,7 @@ function renderBoard() {
     const blackPieces = gameBoard.blackBoard;
     const whitePieces = gameBoard.whiteBoard;
     const legalMoves = gameBoard.getLegalMoves();
+    const humanTurn = isHumanTurn();
 
     for (let i = 0; i < gameBoard.BOARD_SIZE; i++) {
         const cell = document.createElement("div");
@@ -95,7 +147,7 @@ function renderBoard() {
         }
 
         if (legalMoves.includes(i)) {
-            if (gameBoard.currentPlayer === humanPlayer) {
+            if (humanTurn) {
                 if (settings.legalMoves) {
                     cell.classList.add("valid-move");
                 }
@@ -109,11 +161,11 @@ function renderBoard() {
 
 function updateGameInfo() {
     const currentPlayerName = gameBoard.currentPlayer === 1 ? "Black" : "White";
-    const humanPlayerName = humanPlayer === 1 ? "Black (You)" : "White (You)";
+    const p1Type = settings.black === "human" ? "Human" : settings.black.toUpperCase();
+    const p2Type = settings.white === "human" ? "Human" : settings.white.toUpperCase();
+    const currentType = gameBoard.currentPlayer === 1 ? p1Type : p2Type;
 
-    currentPlayerSpan.textContent = `${
-        gameBoard.currentPlayer === humanPlayer ? "Player" : "AI"
-    } (${currentPlayerName})`;
+    currentPlayerSpan.textContent = `${currentType} (${currentPlayerName})`;
     blackScoreSpan.textContent = gameBoard.countSetBits(gameBoard.blackBoard);
     whiteScoreSpan.textContent = gameBoard.countSetBits(gameBoard.whiteBoard);
 
@@ -125,9 +177,9 @@ function updateGameInfo() {
         const winner = gameBoard.getWinner();
         let message = "";
         if (winner === 1) {
-            message = `${humanPlayer === 1 ? "You" : "AI"} wins`;
+            message = `Black (${p1Type}) Wins!`;
         } else if (winner === 2) {
-            message = `${humanPlayer === 1 ? "AI" : "You"} wins`;
+            message = `White (${p2Type}) Wins!`;
         } else {
             message = "Draw";
         }
@@ -143,17 +195,16 @@ function updateGameInfo() {
         tempBoard.currentPlayer = 3 - gameBoard.currentPlayer;
 
         if (tempBoard.getLegalMoves().length === 0) {
-            gameBoard.isGameOver();
+            // Both no moves -> Game Over
+            gameBoard.isGameOver(); // Triggers internal state update if needed
             updateGameInfo();
         } else {
-            const passedPlayerName = gameBoard.currentPlayer === humanPlayer ? "Player" : "AI";
+            const passedPlayerName = gameBoard.currentPlayer === 1 ? "Black" : "White";
             showTempMessage(`${passedPlayerName} passed!`);
             gameBoard.applyMove(-1);
             renderBoard();
             updateGameInfo();
-            if (gameBoard.currentPlayer !== humanPlayer) {
-                setTimeout(makeAIMove, 500);
-            }
+            checkNextMove();
         }
     }
 }
@@ -167,14 +218,12 @@ function showTempMessage(message) {
 }
 
 async function handleMove(move) {
-    if (gameBoard.currentPlayer === humanPlayer) {
+    if (isHumanTurn()) {
         clearVisualization();
         gameBoard.applyMove(move);
         renderBoard();
         updateGameInfo();
-        if (!gameBoard.isGameOver() && gameBoard.currentPlayer !== humanPlayer) {
-            setTimeout(makeAIMove, 0);
-        }
+        checkNextMove();
     }
 }
 
@@ -218,35 +267,66 @@ function renderThinking(root) {
     }
 }
 
+function indexToCoord(index) {
+    if (index === -1) return "Pass";
+    const col = index % 8;
+    const row = Math.floor(index / 8);
+    const colStr = String.fromCharCode(65 + col);
+    const rowStr = (row + 1).toString();
+    return colStr + rowStr;
+}
+
 async function makeAIMove() {
     if (gameBoard.isGameOver()) return;
-    clearVisualization();
-    console.log("AI is thinking...");
-    await new Promise((r) => setTimeout(r, 1));
-    const mcts = new MCTS(aiModel, MCTS_PUCT);
-    const root = await mcts.search(gameBoard, MCTS_SIMS, (r) => renderThinking(r));
-    const children = Object.values(root.children);
-    if (children.length === 0) {
-        console.warn("AI has no moves.");
+    isThinking = true;
+    
+    // Determine which model to use
+    const playerType = gameBoard.currentPlayer === 1 ? settings.black : settings.white;
+    const model = loadedModels[playerType];
+    
+    if (!model) {
+        console.error("Model not loaded:", playerType);
+        isThinking = false;
         return;
     }
 
+    clearVisualization();
+    console.log(`${playerType.toUpperCase()} AI is thinking...`);
+    
+    // Yield to UI
+    await new Promise((r) => setTimeout(r, 1));
+
+    const mcts = new MCTS(model, MCTS_PUCT);
+    const root = await mcts.search(gameBoard, MCTS_SIMS, (r) => renderThinking(r));
+    const children = Object.values(root.children);
+    
+    if (children.length === 0) {
+        console.warn("AI has no moves.");
+        isThinking = false;
+        return;
+    }
+
+    // Sort by visits
     children.sort((a, b) => b.visits - a.visits);
     const bestChild = children[0];
     const bestMove = bestChild.move;
-    let logMsg =
-        "--- AI Search Results ---\
-";
+    
+    let logMsg = `--- ${playerType.toUpperCase()} AI Search ---
+`;
     logMsg += `Best Move: ${indexToCoord(bestMove)} (Visits: ${bestChild.visits}, Q: ${(-bestChild.qValue).toFixed(4)})
 `;
     children.slice(0, 5).forEach((child, i) => {
         logMsg += `${i + 1}. ${indexToCoord(child.move)}: Visits=${child.visits}, Q=${(-child.qValue).toFixed(4)}
 `;
     });
-    logMsg += "-------------------------";
     console.log(logMsg);
 
-    await new Promise((r) => setTimeout(r, 5));
+    // Update Future Predictions if available
+    if (window.lastFutureRecon) {
+
+    }
+
+    await new Promise((r) => setTimeout(r, 1));
     clearVisualization();
 
     if (bestMove !== -1) {
@@ -258,14 +338,187 @@ async function makeAIMove() {
 
     renderBoard();
     updateGameInfo();
+    isThinking = false;
+    
+    checkNextMove();
 }
 
-function indexToCoord(index) {
-    if (index === -1) return "PASS";
-    const r = Math.floor(index / 8);
-    const c = index % 8;
-    return String.fromCharCode(65 + c) + (r + 1);
+function renderMiniBoard(container, data, turnsAhead) {
+    container.innerHTML = "";
+    
+    const blackBB = gameBoard.blackBoard;
+    const whiteBB = gameBoard.whiteBoard;
+    
+    // Count current stones
+    let currentStoneCount = 0;
+    for(let i=0; i<64; i++) {
+        const mask = 1n << BigInt(i);
+        if ((blackBB & mask) || (whiteBB & mask)) {
+            currentStoneCount++;
+        }
+    }
+    
+    // Target number of stones to show (Approximate)
+    // For F10, we add a bit more buffer because the prediction is blurrier (Loss 0.14)
+    const countBuffer = (turnsAhead === 10) ? 5 : 0;
+    const targetCount = Math.min(64, currentStoneCount + turnsAhead + countBuffer);
+
+    // Calculate score for each cell
+    const cellScores = [];
+    for(let i=0; i<64; i++) {
+        const pB = data[i*2];
+        const pW = data[i*2+1];
+        cellScores.push({
+            index: i,
+            score: Math.max(pB, pW),
+            probBlack: pB,
+            probWhite: pW
+        });
+    }
+    
+    // Sort by score descending
+    cellScores.sort((a, b) => b.score - a.score);
+    
+    // Determine threshold score based on Top-K
+    let borderScore = 0;
+    if (targetCount > 0 && targetCount <= 64) {
+        borderScore = cellScores[targetCount - 1].score;
+    }
+    
+    // --- Connectivity Filter Step ---
+    const candidates = new Set();
+    const existingStones = [];
+    
+    for (let i = 0; i < 64; i++) {
+        const mask = 1n << BigInt(i);
+        const hasStoneNow = ((blackBB & mask) !== 0n) || ((whiteBB & mask) !== 0n);
+        
+        const pB = data[i*2];
+        const pW = data[i*2+1];
+        let rawVal = Math.max(pB, pW);
+        
+        let isCandidate = false;
+        if (hasStoneNow) {
+            isCandidate = true;
+            existingStones.push(i);
+        } else if (rawVal >= borderScore && rawVal > 0.00001) {
+            isCandidate = true;
+        }
+        
+        if (isCandidate) {
+            candidates.add(i);
+        }
+    }
+    
+    const connected = new Set();
+    const distances = new Map();
+    const queue = [];
+    
+    existingStones.forEach(idx => {
+        if (!connected.has(idx)) {
+            connected.add(idx);
+            distances.set(idx, 0);
+            queue.push(idx);
+        }
+    });
+    
+    if (existingStones.length === 0 && candidates.size > 0) {
+        let bestIdx = cellScores[0].index;
+        connected.add(bestIdx);
+        distances.set(bestIdx, 0);
+        queue.push(bestIdx);
+    }
+
+    const dirs = [-9, -8, -7, -1, 1, 7, 8, 9];
+    
+    // Allow much more distance for F10
+    const maxDistance = (turnsAhead === 10) ? 25 : turnsAhead + 4; 
+
+    while(queue.length > 0) {
+        const curr = queue.shift();
+        const currDist = distances.get(curr);
+        
+        if (currDist >= maxDistance) continue;
+
+        const r = Math.floor(curr / 8);
+        const c = curr % 8;
+        
+        for (let d of dirs) {
+            let nextR = -1, nextC = -1;
+            
+            if (d === -9) { nextR = r-1; nextC = c-1; }
+            else if (d === -8) { nextR = r-1; nextC = c; }
+            else if (d === -7) { nextR = r-1; nextC = c+1; }
+            else if (d === -1) { nextR = r; nextC = c-1; }
+            else if (d === 1)  { nextR = r; nextC = c+1; }
+            else if (d === 7)  { nextR = r+1; nextC = c-1; }
+            else if (d === 8)  { nextR = r+1; nextC = c; }
+            else if (d === 9)  { nextR = r+1; nextC = c+1; }
+            
+            if (nextR >= 0 && nextR < 8 && nextC >= 0 && nextC < 8) {
+                const nextIdx = nextR * 8 + nextC;
+                // Only traverse if it is a candidate
+                if (candidates.has(nextIdx) && !connected.has(nextIdx)) {
+                    connected.add(nextIdx);
+                    distances.set(nextIdx, currDist + 1);
+                    queue.push(nextIdx);
+                }
+            }
+        }
+    }
+    // --------------------------------
+
+    for (let i = 0; i < 64; i++) {
+        const cell = document.createElement("div");
+        cell.classList.add("mini-cell");
+        
+        let probBlack = data[i * 2];
+        let probWhite = data[i * 2 + 1];
+
+        // --- Fix: Parity Correction ---
+        // If turnsAhead is odd (like 5), the perspective is flipped.
+        // If we want to unify with F10 (even, same as current), 
+        // we swap channels for odd turns.
+        if (turnsAhead % 2 !== 0) {
+            const temp = probBlack;
+            probBlack = probWhite;
+            probWhite = temp;
+        }
+        // ------------------------------
+
+        let rawVal = Math.max(probBlack, probWhite);
+        
+        // Visibility Logic:
+        // Must be a candidate AND must be connected to the main group
+        let show = candidates.has(i) && connected.has(i);
+        
+        // Check existing stones again for opacity logic
+        const mask = 1n << BigInt(i);
+        const hasStoneNow = ((blackBB & mask) !== 0n) || ((whiteBB & mask) !== 0n);
+
+        if (show) {
+            const piece = document.createElement("div");
+            piece.classList.add("mini-piece");
+            
+            // Color: strictly by model prediction
+            let isBlackPred = probBlack > probWhite;
+            
+            if (isBlackPred) piece.classList.add("black");
+            else piece.classList.add("white");
+            
+            if (hasStoneNow) {
+                piece.style.opacity = 0.9;
+            } else {
+                piece.style.opacity = 0.6; 
+            }
+            
+            cell.appendChild(piece);
+        }
+        container.appendChild(cell);
+    }
 }
+
+
 
 reviewButton.addEventListener("click", () => {
     startDebugSession();
@@ -288,8 +541,8 @@ function setupLongPress(btn, action) {
         if (e.type === "touchstart") e.preventDefault();
         action();
         timeout = setTimeout(() => {
-            interval = setInterval(action, 200);
-        }, 500);
+            interval = setInterval(action, 1);
+        }, 1);
     };
 
     const stop = () => {
@@ -467,7 +720,8 @@ function loadSettings() {
     try {
         const saved = localStorage.getItem("reversiSettings");
         if (saved) {
-            settings = JSON.parse(saved);
+            const parsed = JSON.parse(saved);
+            settings = { ...settings, ...parsed };
         }
     } catch (e) {
         console.error("Failed to load settings", e);
@@ -475,20 +729,38 @@ function loadSettings() {
     optHeatmap.checked = settings.heatmap;
     optLines.checked = settings.lines;
     optLegal.checked = settings.legalMoves;
+    optBlack.value = settings.black || "human";
+    optWhite.value = settings.white || "moe1";
 }
 
 function saveSettings() {
     settings.heatmap = optHeatmap.checked;
     settings.lines = optLines.checked;
     settings.legalMoves = optLegal.checked;
+    
+    const oldBlack = settings.black;
+    const oldWhite = settings.white;
+    
+    settings.black = optBlack.value;
+    settings.white = optWhite.value;
+    
     localStorage.setItem("reversiSettings", JSON.stringify(settings));
+    
     renderBoard();
+    
     if (!settings.heatmap) {
         const cells = document.querySelectorAll("#board .cell");
         cells.forEach((cell) => (cell.style.backgroundColor = ""));
     }
     if (!settings.lines) {
         mainOverlay.innerHTML = "";
+    }
+    
+    if (oldBlack !== settings.black || oldWhite !== settings.white) {
+        ensureModelsLoaded().then(() => {
+            gameBoard.reset();
+            initGame();
+        });
     }
 }
 
@@ -500,6 +772,18 @@ function initSettingsListeners() {
     optHeatmap.addEventListener("change", saveSettings);
     optLines.addEventListener("change", saveSettings);
     optLegal.addEventListener("change", saveSettings);
+    optBlack.addEventListener("change", saveSettings);
+    optWhite.addEventListener("change", saveSettings);
 }
 
-initGame();
+async function startApp() {
+    try {
+        await tf.setBackend('webgl');
+        console.log("Using TFJS backend:", tf.getBackend());
+    } catch (e) {
+        console.warn("WebGL backend failed, falling back. Error:", e);
+    }
+    initGame();
+}
+
+startApp();

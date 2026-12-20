@@ -13,6 +13,22 @@
                 <div id="board"></div>
             <div id="settings-panel" class="settings-panel">
                 <div class="setting-row">
+                    <span class="setting-label">Black</span>
+                    <select id="opt-black" class="setting-select">
+                        <option value="human">Human</option>
+                        <option value="m2_1" selected>M2.1</option>
+                        <option value="moe1">M1</option>
+                    </select>
+                </div>
+                <div class="setting-row">
+                    <span class="setting-label">White</span>
+                    <select id="opt-white" class="setting-select">
+                        <option value="human">Human</option>
+                        <option value="m2_1" selected>M2.1</option>
+                        <option value="moe1">M1</option>
+                    </select>
+                </div>
+                <div class="setting-row">
                     <span class="setting-label">AI Heatmap</span>
                     <label class="switch">
                         <input type="checkbox" id="opt-heatmap" />
@@ -42,6 +58,9 @@
                 <p>White: <span id="white-score"></span></p>
 
                 <div id="game-message" class="message"></div>
+
+
+
                 <button id="reset-button">Reset Game</button>
                 <button id="settings-button">Settings</button>
                 <button id="review-button" style="display: none">Review Game</button>
@@ -72,7 +91,7 @@
 
         <div id="temp-message" class="temp-message"></div>
         <p class="dev-text">
-            Model : Transformer MoE-1 (Dec 17 '25)<br />
+            Model : Transformer MoE-2 (Jul 16 '26)<br />
             <a href="https://github.com/rsu-Suba/ReversiGPT">Github Repo</a>
         </p>
         <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@latest/dist/tf.min.js"></script>

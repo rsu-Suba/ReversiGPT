@@ -167,12 +167,14 @@ export class OthelloBoard {
         else return 0;
     }
 
-    boardToInputPlanes() {
+    boardToInputPlanes(numPlanes = 2) {
         const playerPlane = new Array(this.BOARD_SIZE).fill(0);
         const opponentPlane = new Array(this.BOARD_SIZE).fill(0);
+        const legalPlane = new Array(this.BOARD_SIZE).fill(0);
 
         const playerBoard = (this.currentPlayer === 1) ? this.blackBoard : this.whiteBoard;
         const enemyBoard = (this.currentPlayer === 1) ? this.whiteBoard : this.blackBoard;
+        const legalMoves = this.getLegalMovesBitboard();
 
         for (let i = 0; i < this.BOARD_SIZE; ++i) {
             const mask = 1n << BigInt(i);
@@ -181,6 +183,9 @@ export class OthelloBoard {
             } else if ((enemyBoard & mask)) {
                 opponentPlane[i] = 1;
             }
+            if ((legalMoves & mask)) {
+                legalPlane[i] = 1;
+            }
         }
 
         const inputPlanes = [];
@@ -188,7 +193,11 @@ export class OthelloBoard {
             const row = [];
             for (let c = 0; c < this.BOARD_LENGTH; ++c) {
                 const index = r * this.BOARD_LENGTH + c;
-                row.push([playerPlane[index], opponentPlane[index]]);
+                if (numPlanes === 3) {
+                    row.push([playerPlane[index], opponentPlane[index], legalPlane[index]]);
+                } else {
+                    row.push([playerPlane[index], opponentPlane[index]]);
+                }
             }
             inputPlanes.push(row);
         }

@@ -1,14 +1,30 @@
 # Python
 __pycache__/
 *.pyc
+.venv/
+venv/
 
-# C++
+# C++ / CMake
 *.so
 build/
+CMakeCache.txt
+CMakeFiles/
+Makefile
+cmake_install.cmake
 
-# Logs
+# Data & Models
+data/
+models/
+*.keras
+*.h5
+*.pt
+*.pth
+
+# Logs & IDE
 logs/
+chat_log/
 *.prof
+.vscode/
 
 # OS
 .DS_Store

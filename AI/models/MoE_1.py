@@ -129,7 +129,7 @@ def build_model(config):
     policy_logits = layers.Reshape((64,))(policy_logits)
     policy_head = layers.Activation('softmax', name='p', dtype='float32')(policy_logits)
 
-    # Value Head
+    # Value Head (M1.h5 actual structure: Conv1D -> Flatten -> Dense(128))
     value_x = layers.Conv1D(8, 1, activation='relu')(x)
     value_x = layers.Flatten()(value_x)
     value_x = layers.Dense(128, activation='relu', name="value_hidden")(value_x)

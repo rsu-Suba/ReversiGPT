@@ -81,7 +81,8 @@ export class MCTS {
             if (onProgress) {
                 onProgress(root);
             }
-            if (i % 2 === 0) await new Promise(r => setTimeout(r, 0));
+            // Yield to browser less frequently for heavy models
+            if (i % 10 === 0) await new Promise(r => setTimeout(r, 0));
         }
 
         return root;
@@ -89,26 +90,104 @@ export class MCTS {
 
     async expand(node) {
         const board = node.gameBoard;
-        const input = tf.tensor4d([board.boardToInputPlanes()], [1, 8, 8, 2], "float32");
-        const predictions = this.model.predict(input);
-        
-        let policy, value;
-        if (Array.isArray(predictions)) {
-             policy = await predictions[0].data();
-             value = (await predictions[1].data())[0];
-             predictions.forEach(t => t.dispose());
-        } else {
-             const outputs = Object.values(predictions);
-             let pTensor, vTensor;
-             for(let t of outputs) {
-                 if (t.size === 64) pTensor = t;
-                 if (t.size === 1) vTensor = t;
-             }
-             policy = await pTensor.data();
-             value = (await vTensor.data())[0];
-             outputs.forEach(t => t.dispose());
+        let numPlanes = 2;
+        if (this.model.inputs[0] && this.model.inputs[0].shape && this.model.inputs[0].shape[3] === 3) {
+            numPlanes = 3;
         }
-        input.dispose();
+        const mainInput = tf.tensor4d([board.boardToInputPlanes(numPlanes)], [1, 8, 8, numPlanes], "float32");
+        
+        let predictions;
+        let dummy1, dummy2;
+
+        // Optimized execution branching
+        if (this.model.inputs.length > 1) {
+            // TD-4 Support: Multiple inputs likely imply dynamic control flow (TeacherForcingSwitch)
+            dummy1 = tf.zerosLike(mainInput);
+            dummy2 = tf.zerosLike(mainInput);
+            const inputs = [mainInput, dummy1, dummy2];
+            
+            if (this.model.executeAsync) {
+                predictions = await this.model.executeAsync(inputs);
+            } else {
+                predictions = this.model.predict(inputs);
+            }
+        } else {
+            // Standard models (MoE-1, etc.): Synchronous predict is faster and warning-free
+            predictions = this.model.predict(mainInput);
+        }
+        
+        let pTensor, vTensor, rec5Tensor, rec10Tensor;
+
+        // Robust extraction logic
+        let outputList = [];
+        if (Array.isArray(predictions)) {
+            outputList = predictions;
+        } else if (predictions instanceof tf.Tensor) {
+            outputList = [predictions];
+        } else {
+            // Object / Map - Try names first
+            if (predictions['p']) pTensor = predictions['p'];
+            if (predictions['v']) vTensor = predictions['v'];
+            if (predictions['rec5']) rec5Tensor = predictions['rec5'];
+            if (predictions['rec10']) rec10Tensor = predictions['rec10'];
+            
+            if (!pTensor || !vTensor) {
+                 outputList = Object.values(predictions);
+            }
+        }
+
+        if (outputList.length > 0) {
+            const recs = [];
+            for (const t of outputList) {
+                if (t.size === 64) pTensor = t;
+                else if (t.size === 1 || t.size === 2) vTensor = t;
+                else if (t.size === 128) recs.push(t);
+            }
+            if (recs.length >= 1) rec5Tensor = recs[0];
+            if (recs.length >= 2) rec10Tensor = recs[1];
+        }
+        
+        if (!pTensor || !vTensor) {
+            console.error("Critical: Could not identify Policy or Value tensors from model output.", predictions);
+            mainInput.dispose();
+            if (dummy1) dummy1.dispose();
+            if (dummy2) dummy2.dispose();
+            // Dispose any found tensors to avoid leak
+            if (pTensor) pTensor.dispose();
+            if (vTensor) vTensor.dispose();
+            if (rec5Tensor) rec5Tensor.dispose();
+            if (rec10Tensor) rec10Tensor.dispose();
+            if (Array.isArray(outputList)) outputList.forEach(t => t !== pTensor && t !== vTensor && t !== rec5Tensor && t !== rec10Tensor ? t.dispose() : null);
+            return 0; // Fallback
+        }
+
+        const policy = await pTensor.data();
+        const value = (await vTensor.data())[0];
+        
+        if (rec5Tensor && rec10Tensor) {
+            const r5 = await rec5Tensor.data();
+            const r10 = await rec10Tensor.data();
+            window.lastFutureRecon = { rec5: r5, rec10: r10 };
+        } else if (rec5Tensor) {
+             const r5 = await rec5Tensor.data();
+             window.lastFutureRecon = { rec5: r5, rec10: new Float32Array(128) };
+        }
+
+        // Cleanup
+        mainInput.dispose();
+        if (dummy1) dummy1.dispose();
+        if (dummy2) dummy2.dispose();
+        
+        pTensor.dispose();
+        vTensor.dispose();
+        if (rec5Tensor) rec5Tensor.dispose();
+        if (rec10Tensor) rec10Tensor.dispose();
+        // Also dispose any other unused tensors in the list
+        if (outputList.length > 0) {
+             outputList.forEach(t => {
+                 if(t !== pTensor && t !== vTensor && t !== rec5Tensor && t !== rec10Tensor) t.dispose();
+             });
+        }
 
         const legalMoves = board.getLegalMoves();
         

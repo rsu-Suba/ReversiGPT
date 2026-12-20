@@ -1,7 +1,8 @@
 tensorflow
-keras
+flask
 numpy
+seaborn
+fastapi
+uvicorn[standard]
+websockets
 msgpack
-pyyaml
-tqdm
-pybind11

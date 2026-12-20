@@ -63,6 +63,7 @@ def try_load_model(model_path, config=None):
         config['arch'] = 'moe_2'
         print(f" [Auto-Config] Detected MoE-2 model from path: {model_path}")
 
+    # Set up custom objects based on architecture hint
     arch_hint = config.get('arch', 'transformer').lower()
     load_custom_objects = custom_objects.copy()
     
@@ -85,15 +86,17 @@ def try_load_model(model_path, config=None):
             arch = identify_architecture(model)
             print(f"Successfully loaded model directly. Identified architecture: {arch.upper()} ({model_path})")
 
+            # Check if steps overriding is needed for Zero-shot Depth Extrapolation
             if config and 'steps' in config:
                 target_steps = config['steps']
                 current_steps = None
                 
+                # DynamicAssembly レイヤーを探して現在の steps を取得
                 for layer in model.layers:
                     if hasattr(layer, 'steps'):
                         current_steps = layer.steps
                         break
-                    if hasattr(layer, 'layers'):
+                    if hasattr(layer, 'layers'): # ネストされている場合
                         for sub_layer in layer.layers:
                             if hasattr(sub_layer, 'steps'):
                                 current_steps = sub_layer.steps

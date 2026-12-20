@@ -76,6 +76,7 @@ def process_and_write_file(args):
                                 else:
                                     val_list = [float(value_raw)]
                                 
+                                # Construct (8, 8, 3) plane
                                 input_planes = np.zeros((8, 8, 3), dtype=np.float32)
                                 for i in range(64):
                                     r, c = divmod(i, 8)
